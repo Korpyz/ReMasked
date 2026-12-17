@@ -886,7 +886,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         float min_x=1.f,min_y=1.f,max_x=0.f,max_y=0.f;
         const u32 attr_reg=regs.vs.GetRegisterForAttribute(1); // conventional texture0 input
         for (u32 i=vertex_info.vs_input_index_min; i<=vertex_info.vs_input_index_max; ++i) {
-            loader.LoadVertex(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress(), i, i, input, defaults);
+            loader.LoadVertexAttribute(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress(), i,
+                                       attr_reg, input, defaults);
             min_x=std::min(min_x,input[attr_reg][0].ToFloat32()); min_y=std::min(min_y,input[attr_reg][1].ToFloat32());
             max_x=std::max(max_x,input[attr_reg][0].ToFloat32()); max_y=std::max(max_y,input[attr_reg][1].ToFloat32());
         }

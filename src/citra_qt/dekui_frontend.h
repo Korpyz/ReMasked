@@ -8,6 +8,9 @@ QWidget* CreateLauncher(QWidget* parent, std::function<void()> start, std::funct
 void OpenLauncherMods(QWidget* launcher);
 void ApplySelectedIcon();
 void RuntimeInput();
+#ifdef ENABLE_MM3D_GAME_FOLDER
+bool ConfigureBootFrameRate(QWidget* parent);
+#endif
 #ifdef __APPLE__
 void SyncCloudSaves(QWidget* parent, bool manual = false);
 void OpenCloudSettings(QWidget* parent, bool running);

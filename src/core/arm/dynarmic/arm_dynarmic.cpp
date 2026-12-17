@@ -1,3 +1,6 @@
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+#include "mm3d/glare_depth_tiles.h"
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/interpolation_performance.h"
 #endif
@@ -136,6 +139,11 @@ public:
     explicit DynarmicUserCallbacks(ARM_Dynarmic& parent)
         : parent(parent), svc_context(parent.system), memory(parent.memory) {}
     ~DynarmicUserCallbacks() = default;
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+    static constexpr u32 VisibilityDepthRead = 0xfff960;
+    MM3D::GlareDepthTiles visibility_tiles;
+#endif
+
 
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::FormCamera::Hook form_camera;
@@ -229,6 +237,18 @@ public:
 #endif
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
         const auto instruction=memory.Read32OrNullopt(vaddr);
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+        if (vaddr == 0x183e98 && instruction == 0xe7920100) {
+            const auto process = parent.system.Kernel().GetCurrentProcess();
+            if (process && process->codeset &&
+                MM3D::RomRegion::UsesRemaskedPresentation(process->codeset->program_id) &&
+                memory.Read32OrNullopt(0x183e9c) == 0xe3d004ff &&
+                memory.Read32OrNullopt(0x183edc) == 0xdaffffbb &&
+                memory.Read32OrNullopt(0x183f04) == 0xe5810000) {
+                return 0xef000000 | VisibilityDepthRead;
+            }
+        }
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
         if(instruction&&MM3D::ScreenShrink::Instruction(vaddr,*instruction)!=*instruction) {
             struct CodeMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} code{memory};
@@ -651,6 +671,21 @@ public:
     }
 
     void CallSVC(std::uint32_t swi) override {
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+        if (swi == VisibilityDepthRead && parent.jit->Regs()[15] == 0x183e9c) {
+            auto& regs = parent.jit->Regs();
+            const VAddr addr = regs[2] + (regs[0] << 2);
+            if (addr < Memory::VRAM_VADDR || addr >= Memory::VRAM_VADDR_END || (addr & 3)) {
+                regs[0] = memory.Read32(addr);
+                return;
+            }
+            regs[0] = visibility_tiles.Read(addr, parent.system.CoreTiming().GetGlobalTimeUs().count(),
+                                            [&](VAddr base, auto& bytes) {
+                                                memory.ReadBlock(base, bytes.data(), bytes.size());
+                                            });
+            return;
+        }
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
         if(swi==MM3D::ScreenShrink::GuardSVC) {
             auto& regs=parent.jit->Regs();
@@ -1953,6 +1988,9 @@ void ARM_Dynarmic::PrepareReschedule() {
 }
 
 void ARM_Dynarmic::ClearInstructionCache() {
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+    cb->visibility_tiles = {};
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
     cb->menu_page_switch={};cb->menu_memory={};cb->menu_backdrop={};cb->menu_sound_context=0;
     for(const auto& j : camera_other_jits) j.second->ClearCache();
@@ -1980,6 +2018,9 @@ std::shared_ptr<Memory::PageTable> ARM_Dynarmic::GetPageTable() const {
 }
 
 void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
+#if defined(ENABLE_MM3D_PRESENTATION) && defined(ENABLE_MM3D_GAME_FOLDER)
+    if (current_page_table != page_table) cb->visibility_tiles = {};
+#endif
     current_page_table = page_table;
     ThreadContext ctx{};
     if (jit) {

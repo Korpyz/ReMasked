@@ -20,7 +20,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
-      EXTRA_QT_PLUGINS: waylandcompositor
+      EXTRA_QT_PLUGINS: waylandcompositor;tls
       EXTRA_PLATFORM_PLUGINS: libqwayland-egl.so;libqwayland-generic.so
     steps:
       - name: Free unused hosted-runner SDKs before pulling build image
@@ -93,6 +93,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache-linux-arm64
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
+      EXTRA_QT_PLUGINS: tls
       EXTRA_PLATFORM_PLUGINS: libqwayland-egl.so;libqwayland-generic.so
     steps:
       - uses: actions/checkout@v6

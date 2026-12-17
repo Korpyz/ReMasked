@@ -26,7 +26,6 @@ using DoubleSecs = std::chrono::duration<double, std::chrono::seconds::period>;
 using std::chrono::duration_cast;
 using std::chrono::microseconds;
 
-constexpr double FRAME_LENGTH = 1.0 / SCREEN_REFRESH_RATE;
 // Purposefully ignore the first five frames, as there's a significant amount of overhead in
 // booting that we shouldn't account for
 constexpr std::size_t IgnoreFrames = 5;
@@ -35,7 +34,8 @@ namespace Core {
 
 bool PerfStats::game_frames_updated = true;
 
-PerfStats::PerfStats(u64 title_id) : title_id(title_id) {
+PerfStats::PerfStats(u64 title_id, s64 vblank_ticks)
+    : title_id(title_id), expected_frame_seconds(static_cast<double>(vblank_ticks) / BASE_CLOCK_RATE_ARM11) {
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::ResetGuestFrames();
 #endif
@@ -205,7 +205,7 @@ PerfStats::Results PerfStats::GetLastStats() {
 double PerfStats::GetLastFrameTimeScale() const {
     std::scoped_lock lock{object_mutex};
 
-    return duration_cast<DoubleSecs>(previous_frame_length).count() / FRAME_LENGTH;
+    return duration_cast<DoubleSecs>(previous_frame_length).count() / expected_frame_seconds;
 }
 
 double PerfStats::GetStableFrameTimeScale() const {
@@ -215,7 +215,7 @@ double PerfStats::GetStableFrameTimeScale() const {
         (duration_cast<DoubleSecs>(previous_frame_length).count() +
          duration_cast<DoubleSecs>(previous_previous_frame_length).count()) /
         2;
-    return stable_previous_frame_length / FRAME_LENGTH;
+    return stable_previous_frame_length / expected_frame_seconds;
 }
 
 void FrameLimiter::WaitOnce() {

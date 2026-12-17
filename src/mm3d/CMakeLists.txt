@@ -99,6 +99,11 @@ add_executable(mm3d_camera_live_tests camera_live_tests.cpp)
 target_include_directories(mm3d_camera_live_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME mm3d_camera_live COMMAND mm3d_camera_live_tests)
 
+add_executable(mm3d_glare_depth_tiles_tests glare_depth_tiles_tests.cpp)
+set_target_properties(mm3d_glare_depth_tiles_tests PROPERTIES WIN32_EXECUTABLE FALSE)
+target_include_directories(mm3d_glare_depth_tiles_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mm3d_glare_depth_tiles COMMAND mm3d_glare_depth_tiles_tests)
+
 if(ENABLE_SDL2)
     add_executable(mm3d_controller_tests controller_tests.cpp)
     # Keep this as a console test on Windows; the game targets use the GUI

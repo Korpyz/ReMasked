@@ -21,7 +21,7 @@ namespace Core {
  */
 class PerfStats {
 public:
-    explicit PerfStats(u64 title_id);
+    PerfStats(u64 title_id, s64 vblank_ticks);
     ~PerfStats();
 
     using Clock = std::chrono::high_resolution_clock;
@@ -128,6 +128,7 @@ private:
 
     /// Title ID for the game that is running. 0 if there is no game running yet
     u64 title_id{0};
+    const double expected_frame_seconds;
     /// Current index for writing to the perf_history array
     std::size_t current_index{0};
     /// Stores an hour of historical frametime data useful for processing and tracking performance

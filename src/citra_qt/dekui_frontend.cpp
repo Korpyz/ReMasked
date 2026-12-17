@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#ifdef ENABLE_MM3D_GAME_FOLDER
+#include "mm3d/desktop_motion.h"
+#endif
 #include <array>
 #include <algorithm>
 #include <functional>
@@ -49,6 +52,14 @@
 #include "citra_qt/dekui_import.h"
 #ifdef Q_OS_MACOS
 #include "citra_qt/dekui_icloud.h"
+#endif
+#ifdef ENABLE_MM3D_GAME_FOLDER
+#include "mm3d/high_refresh.h"
+#include <QCryptographicHash>
+#include <QEventLoop>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #endif
 #include "common/param_package.h"
 #include "common/scm_rev.h"
@@ -114,18 +125,60 @@ QJsonObject Presentation() {
         defaults.insert(i.key(), i.value());
     return defaults;
 }
+#ifdef ENABLE_MM3D_GAME_FOLDER
+QString PrepareHighRefresh() {
+    const QString user = Root() + QStringLiteral("/user/");
+    QFile restoration(user + QStringLiteral("load/mods/0004000000125500/code.bps"));
+    const auto sha = [](const QByteArray& bytes) {
+        return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    };
+    if (RomRegion::EuropeanPreview() || restoration.size() != 602491 || !restoration.open(QIODevice::ReadOnly) ||
+        sha(restoration.readAll()) != "0c3b2c6286dcc9a6a6608b4bc567a6cb1a3fa68415a9875012aea0a29ef9312a")
+        return QStringLiteral("120 FPS requires the USA Rev 1 ReMasked setup.");
+    const QString path = QFileInfo(PresentationPath()).dir().filePath(QStringLiteral("rf-120.ips"));
+    const auto valid = [&](const QByteArray& bytes) {
+        return bytes.size() == 3184 && sha(bytes) ==
+            "71512d1dc4406a36a51727e98eecdce52dcc73d4237c6c4f22355b2303438229";
+    };
+    QFile cached(path);
+    if (cached.size() == 3184 && cached.open(QIODevice::ReadOnly) && valid(cached.readAll()))
+        return {};
+    QNetworkAccessManager network;
+    QNetworkRequest request(QUrl(QStringLiteral("https://raw.githubusercontent.com/rfandango/azahar-rf/"
+        "b4888ba34c3a467da1d7a93e68283dd5f1605312/src/android/app/src/main/assets/"
+        "bundled_mods/0004000000125500/fps120/code_pr.ips")));
+    request.setTransferTimeout(15000);
+    auto* reply = network.get(request);
+    QEventLoop loop;
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (reply->error() != QNetworkReply::NoError)
+        return QStringLiteral("Could not download the 120 FPS patch. ") + reply->errorString();
+    const auto bytes = reply->readAll();
+    if (!valid(bytes))
+        return QStringLiteral("The downloaded 120 FPS patch failed verification.");
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile output(path);
+    if (!output.open(QIODevice::WriteOnly) || output.write(bytes) != bytes.size() || !output.commit())
+        return QStringLiteral("Could not save the verified 120 FPS patch.");
+    return {};
+}
+#endif
+void SetValues(const QJsonObject& changes) {
+    const bool ready = QFileInfo::exists(Root() + QStringLiteral("/user/setup/ready.json"));
+    const QString path = ready ? PresentationPath() : PrefsPath();
+    auto document = Read(path);
+    auto values = ready ? document : document.value(QStringLiteral("pending_settings")).toObject();
+    for (auto it = changes.begin(); it != changes.end(); ++it)
+        values.insert(it.key(), it.value());
+    if (ready)
+        document = values;
+    else
+        document.insert(QStringLiteral("pending_settings"), values);
+    Write(path, document);
+}
 void Set(const QString& key, const QJsonValue& value) {
-    if (QFileInfo::exists(Root() + QStringLiteral("/user/setup/ready.json"))) {
-        auto obj = Read(PresentationPath());
-        obj.insert(key, value);
-        Write(PresentationPath(), obj);
-    } else {
-        auto prefs = Read(PrefsPath());
-        auto pending = prefs.value(QStringLiteral("pending_settings")).toObject();
-        pending.insert(key, value);
-        prefs.insert(QStringLiteral("pending_settings"), pending);
-        Write(PrefsPath(), prefs);
-    }
+    SetValues({{key, value}});
 }
 void SetPreference(const QString& key, const QString& value) {
     auto obj = Read(PrefsPath());
@@ -736,21 +789,41 @@ class SettingsDialog final : public QDialog {
     void Graphics() {
         Bool(QStringLiteral("Disable fog"), QStringLiteral("disable_fog"));
         const auto data = Presentation();
-        const int mode = !data.value(QStringLiteral("interpolation_60fps")).toBool(true) ? 0
+        int mode = !data.value(QStringLiteral("interpolation_60fps")).toBool(true) ? 0
                          : data.value(QStringLiteral("interpolation_cpu_vertices")).toBool(true)
                              ? 1
                              : 2;
-        Choice(QStringLiteral("Frame rate"),
-               {QStringLiteral("Original 30 FPS"), QStringLiteral("60 FPS CPU interpolation"),
-                QStringLiteral("60 FPS GPU interpolation")},
-               mode, [this](int v) {
-                   Set(QStringLiteral("interpolation_60fps"), v != 0);
-                   Set(QStringLiteral("interpolation_cpu_vertices"), v != 2);
-                   if (v != 0) {
+        QStringList modes{QStringLiteral("Original 30 FPS"), QStringLiteral("60 FPS CPU interpolation"),
+                          QStringLiteral("60 FPS GPU interpolation")};
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        modes.append(QStringLiteral("120 FPS (experimental, USA Rev 1)"));
+        if (data.value(QStringLiteral("native_120fps")).toBool())
+            mode = 3;
+#endif
+        Choice(QStringLiteral("Frame rate"), modes, mode, [this, mode](int v) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+                   if (v == 3 || mode == 3) {
+                       const QString error = running ? QStringLiteral("Quit to the launcher to change 120 FPS mode.")
+                                                     : v == 3 ? PrepareHighRefresh() : QString{};
+                       if (!error.isEmpty()) {
+                           QMessageBox::information(this, QStringLiteral("Frame rate"), error);
+                           Render();
+                           return;
+                       }
+                   }
+#endif
+                   const bool interpolate = v == 1 || v == 2;
+                   QJsonObject changes{{QStringLiteral("interpolation_60fps"), interpolate},
+                                       {QStringLiteral("interpolation_cpu_vertices"), v != 2}};
+#ifdef ENABLE_MM3D_GAME_FOLDER
+                   changes.insert(QStringLiteral("native_120fps"), v == 3);
+#endif
+                   SetValues(changes);
+                   if (interpolate || v == 3) {
                        QSettings ini(DesktopImport::NativeSettingsPath(), QSettings::IniFormat);
                        ini.setValue(QStringLiteral("Renderer/use_vsync"), true);
                        ini.setValue(QStringLiteral("Renderer/use_vsync/default"), false);
-                       ini.setValue(QStringLiteral("Renderer/use_hw_shader"), v == 2);
+                       ini.setValue(QStringLiteral("Renderer/use_hw_shader"), v >= 2);
                        ini.setValue(QStringLiteral("Renderer/use_hw_shader/default"), false);
                        ini.sync();
                    }
@@ -1007,6 +1080,14 @@ class SettingsDialog final : public QDialog {
                 Bool(QStringLiteral("Controller neutral item prompts"),
                      QStringLiteral("controller_neutral_item_prompts"), true);
             }
+#ifdef ENABLE_MM3D_GAME_FOLDER
+            const auto motion = Presentation();
+            Choice(QStringLiteral("Motion source"), {QStringLiteral("Automatic (controller gyro)"), QStringLiteral("Profile setting"), QStringLiteral("Off")},
+                   motion.value(QStringLiteral("desktop_motion_source")).toInt(), [](int v) { Set(QStringLiteral("desktop_motion_source"), v); });
+            Number(QStringLiteral("Gyro sensitivity (×)"), QStringLiteral("desktop_gyro_sensitivity"), 1, .25, 4, .05);
+            Bool(QStringLiteral("Invert gyro aim X"), QStringLiteral("desktop_invert_aim_x"));
+            Bool(QStringLiteral("Invert gyro aim Y"), QStringLiteral("desktop_invert_aim_y"));
+#endif
             DesktopImport::BindingControls(box, this);
         } else if (page == QStringLiteral("Audio")) {
             Bool(QStringLiteral("Accurate HLE audio"), QStringLiteral("accurate_hle_audio"), true);
@@ -1294,6 +1375,29 @@ bool NavigateLauncher(QWidget* dialog, int key) {
     return launcher && launcher->Navigate(key);
 }
 } // namespace
+#ifdef ENABLE_MM3D_GAME_FOLDER
+bool ConfigureBootFrameRate(QWidget* parent) {
+    const auto settings = Presentation();
+    DesktopMotion::Apply(settings.value(QStringLiteral("desktop_motion_source")).toInt(),
+                         static_cast<float>(settings.value(QStringLiteral("desktop_gyro_sensitivity")).toDouble(1)),
+                         settings.value(QStringLiteral("desktop_invert_aim_x")).toBool(),
+                         settings.value(QStringLiteral("desktop_invert_aim_y")).toBool());
+    const bool enabled = settings.value(QStringLiteral("native_120fps")).toBool();
+    RequestHighRefresh(enabled);
+    if (enabled) {
+        const auto error = PrepareHighRefresh();
+        if (!error.isEmpty()) {
+            QMessageBox::warning(parent, QStringLiteral("Frame rate"), error);
+            return false;
+        }
+        ::Settings::values.use_hw_shader.SetGlobal(true);
+        ::Settings::values.use_hw_shader = true;
+        ::Settings::values.use_vsync.SetGlobal(true);
+        ::Settings::values.use_vsync = true;
+    }
+    return true;
+}
+#endif
 void ApplySelectedIcon() {
     ApplyIcon();
 }

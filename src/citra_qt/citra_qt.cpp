@@ -1312,7 +1312,28 @@ void GMainWindow::ConnectWidgetEvents() {
                 return InputCommon::GetControllerButtonBinds(device,PhysicalButton(i));
             };
             const auto& current=Settings::values.current_input_profile;
-            auto mapped=Select(current,InputCommon::GetConnectedControllers(),buttons,analogs,
+            const auto controllers = InputCommon::GetConnectedControllers();
+            if (controllers.size() == 1) {
+                const auto& pad = controllers.front();
+                const Common::ParamPackage bound(current.analogs.front());
+                if (UsesStandardPad(current, bound) && !SameDevice(pad, bound)) {
+                    int index = SavedPadProfile(Settings::values.input_profiles, pad);
+                    if (index < 0) {
+                        auto fallback = current;
+                        if (Map(fallback, pad, button_binds, InputCommon::GetControllerAnalogBinds)) {
+                            index = static_cast<int>(Settings::values.input_profiles.size());
+                            Settings::values.input_profiles.push_back(std::move(fallback));
+                        }
+                    }
+                    if (index >= 0) {
+                        Settings::SaveProfile(Settings::values.current_input_profile_index);
+                        Settings::LoadProfile(index);
+                        system.ApplySettings();
+                        config->Save();
+                    }
+                }
+            }
+            auto mapped=Select(current,controllers,buttons,analogs,
                 button_binds,InputCommon::GetControllerAnalogBinds);
             if(mapped) {
                 int index=Settings::values.current_input_profile_index;
@@ -1894,9 +1915,13 @@ void GMainWindow::BootGame(const QString& filename) {
         ShutdownGame();
     }
 
-#if defined(ENABLE_MM3D_GAME_FOLDER) && defined(Q_OS_MACOS)
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    if (!MM3D::DesktopFrontend::ConfigureBootFrameRate(this))
+        return;
+#ifdef Q_OS_MACOS
     if (!emu_thread)
         MM3D::DesktopFrontend::SyncCloudSaves(this);
+#endif
 #endif
 
     const bool is_artic = filename.startsWith(QString::fromStdString("articbase:/")) ||
@@ -4113,6 +4138,12 @@ void GMainWindow::UpdateStatusBar() {
     }
 
     auto results = system.GetAndResetPerfStats();
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    static const bool trace_timing = qEnvironmentVariableIsSet("REMASKED_FRAME_TIMING");
+    if (trace_timing)
+        LOG_INFO(Frontend, "ReMasked timing: game_fps={:.1f} speed={:.1f}%",
+                 results.game_fps, results.emulation_speed * 100.0);
+#endif
 
     if (show_artic_label) {
         const bool do_mb = results.artic_transmitted >= (1000.0 * 1000.0);

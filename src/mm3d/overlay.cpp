@@ -1,3 +1,6 @@
+#ifdef ENABLE_MM3D_GAME_FOLDER
+#include "mm3d/desktop_motion.h"
+#endif
 #include "mm3d/tunic_color.h"
 // Copyright 2026 MM3D presentation contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -120,6 +123,10 @@ void ApplyFrameInterpolation(bool enabled, bool cpu_vertices) {
              enabled, cpu_vertices ? "CPU" : "GPU");
 }
 void ApplyPresentationSettings(const Settings& settings) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    DesktopMotion::Apply(settings.desktop_motion_source, settings.desktop_gyro_sensitivity,
+                         settings.desktop_invert_aim_x, settings.desktop_invert_aim_y);
+#endif
     ApplyFrameInterpolation(settings.interpolation_60fps, settings.interpolation_cpu_vertices);
     HudAdjustments::Apply(settings.player_hud);
     PlayerHud::ApplyRupeeKeys(settings.rupee_keys);
@@ -863,7 +870,29 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             }
             help_text("Mutes background and battle music. Keeps sound effects, short jingles and playable songs. Applies immediately.");
         };
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        const auto motion_controls = [&] {
+            auto& s = state.settings;
+            bool changed = AndroidMenuStyle::Combo("Motion source", &s.desktop_motion_source,
+                "Automatic (controller gyro)\0Profile setting\0Off\0");
+            changed |= ImGui::SliderFloat("Gyro sensitivity", &s.desktop_gyro_sensitivity, .25f, 4.f, "%.2fx");
+            changed |= AndroidMenuStyle::Checkbox("Invert gyro aim X", &s.desktop_invert_aim_x);
+            changed |= AndroidMenuStyle::Checkbox("Invert gyro aim Y", &s.desktop_invert_aim_y);
+            if (changed) {
+                DesktopMotion::Apply(s.desktop_motion_source, s.desktop_gyro_sensitivity,
+                                     s.desktop_invert_aim_x, s.desktop_invert_aim_y);
+                state.status = s.Save(state.directory+"presentation.json") ? "Motion settings saved" : "Could not save motion settings";
+            }
+        };
+#endif
         const auto interpolation_control=[&]() {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+            if (state.settings.native_120fps) {
+                ImGui::TextUnformatted("Frame rate: 120 FPS (experimental)");
+                help_text("Quit to the launcher to change 120 FPS mode.");
+                return;
+            }
+#endif
             int method = !state.settings.interpolation_60fps ? 0 :
                 state.settings.interpolation_cpu_vertices ? 1 : 2;
 #ifdef __ANDROID__
@@ -877,6 +906,9 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             hover_help("Recommended interpolation option to avoid stutter");
             changed |= AndroidMenuStyle::RadioButton("60FPS GPU interpolation", &method, 2);
             hover_help("Better performance but worse stuttering, not recommended.");
+#endif
+#ifdef ENABLE_MM3D_GAME_FOLDER
+            help_text("120 FPS (experimental) is available in startup Settings for USA Rev 1.");
 #endif
             if (changed) {
                 state.settings.interpolation_60fps = method != 0;
@@ -1502,6 +1534,9 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 end_page();
             }
             if(begin_page("Controls")) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+                motion_controls();
+#endif
                 text_controls();
 #if defined(ANDROID) || defined(ENABLE_MM3D_GAME_FOLDER)
                 const auto android = AndroidMenu::Snapshot();
@@ -1713,6 +1748,9 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         if(ImGui::BeginTabItem("HUD")){hud_controls();ImGui::EndTabItem();}
         if(ImGui::BeginTabItem("Difficulty")){difficulty_controls();ImGui::EndTabItem();}
         if(ImGui::BeginTabItem("Controls")) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+            motion_controls();
+#endif
             text_controls();
             if(ImGui::Button("Configure controller / keyboard"))PlayerSettings::controls.store(true);
 #ifndef __ANDROID__

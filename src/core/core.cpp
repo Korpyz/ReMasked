@@ -471,7 +471,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     cheat_engine.LoadCheatFile(title_id);
     cheat_engine.Connect(process->process_id);
 
-    perf_stats = std::make_unique<PerfStats>(title_id);
+    perf_stats = std::make_unique<PerfStats>(title_id, gpu->VBlankTicks());
 
     if (Settings::values.dump_textures) {
         custom_tex_manager->PrepareDumping(title_id);

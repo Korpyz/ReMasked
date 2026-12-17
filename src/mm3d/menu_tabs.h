@@ -67,8 +67,11 @@ struct Hook {
         U32 source=0,all=scratch.Child(m,layout+8,"all"),old_tabs=0;
         for(auto n:nodes){
             if(Named(m,n,"btn_item_omen_g"))old_tabs=n;
-            auto geo=m.Read(n+0x28);if(!geo)continue;auto type=m.Read(*geo+4);
-            if(!source&&type&&(*type&65535)==6&&Pointer(*geo,0x7c))source=n;
+            if (source) continue;
+            auto geo = m.Read(n + 0x28);
+            if (!geo || !Pointer(*geo, 0x7c)) continue;
+            auto type = m.Read(*geo + 4);
+            if (type && (*type & 65535) == 6) source = n;
         }
         auto alpha=m.Read((all?all:layout+8)+0x134);if(!source||!alpha)return content;
         float fade=std::bit_cast<float>(*alpha);if(!std::isfinite(fade)||fade<=0||fade>1)return content;

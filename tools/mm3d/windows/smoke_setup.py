@@ -14,6 +14,10 @@ def check(package):
         with zipfile.ZipFile(package) as archive:
             archive.extractall(tmp)
         root = Path(tmp) / 'dekui'
+        if not (root / 'Qt6Network.dll').is_file():
+            raise RuntimeError('Missing Qt6Network.dll required for 120 FPS patch download')
+        if not any((root / 'plugins/tls').glob('*.dll')):
+            raise RuntimeError('Missing Qt TLS backend plugin under plugins/tls')
         env = os.environ.copy()
         env['PATH'] = str(Path(os.environ['SystemRoot']) / 'System32')
         subprocess.run([str(root / 'Majora-ReMasked.exe'), '--version'],

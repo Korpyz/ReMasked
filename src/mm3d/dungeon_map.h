@@ -224,7 +224,9 @@ struct Hook {
             std::vector<Write> probe;std::vector<U32> nodes;
             map_prompts.icon=map_prompts.text=0;map_prompts.texture=map_prompts.Parts(m);
             if(helper.Transform(m,layout+8,probe,nodes,{1,0,0,1,0,0}))for(auto node:nodes) {
-                auto geo=m.Read(node+0x28);if(!geo)continue;auto kind=m.Read(*geo+4);if(!kind)continue;
+                auto geo=m.Read(node+0x28);
+                if(!geo||!Pointer(*geo,8))continue;
+                auto kind=m.Read(*geo+4);if(!kind)continue;
                 if(!map_prompts.icon&&(*kind&65535)==6&&Pointer(*geo,0x7c))map_prompts.icon=node;
                 if(!map_prompts.text&&(*kind&65535)==3&&Pointer(*geo,0x30c)) {
                     auto font=m.Read(*geo+0x28);if(font&&Pointer(*font,0x14))map_prompts.text=node;

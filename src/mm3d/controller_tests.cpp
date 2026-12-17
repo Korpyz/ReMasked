@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #include "mm3d/controller_autoconfig.h"
+#include "mm3d/desktop_motion.h"
 #include "input_common/sdl/sdl_impl.h"
 
 static void Check(bool value,const char* message) {
@@ -91,6 +92,24 @@ int main() {
             auto explicitly_custom=mapped;explicitly_custom.name="Controller (custom)";
             auto active_other=candidate;active_other.Set("guid","other");active_other.Set("active",1);
             Check(!A::Select(explicitly_custom,{active_other},original.buttons,original.analogs,buttons,analogs),"manual mapping equal to template must remain protected");
+            {
+                namespace M = MM3D::DesktopMotion;
+                auto pad = mapped;
+                pad.motion_device = "engine:motion_emu";
+                Check(A::SameDevice(Common::ParamPackage(M::Binding(pad)), candidate),
+                      "automatic gyro follows the pad selected for movement");
+                M::Apply(M::Off, 1, false, false);
+                Check(M::Binding(pad) == "engine:null", "motion off stops controller input");
+                M::Apply(M::Profile, 1, false, false);
+                Check(M::Binding(pad) == pad.motion_device, "explicit profile motion is preserved");
+                M::Apply(M::Automatic, 1, false, false);
+                pad.motion_device = "engine:cemuhookudp";
+                Check(M::Binding(pad) == pad.motion_device, "automatic respects a custom motion provider");
+            }
+            Check(A::SavedPadProfile({original, explicitly_custom, mapped}, candidate) == 1,
+                  "reconnecting restores a saved custom pad profile before its automatic profile");
+            Check(A::SavedPadProfile({mapped}, active_other) < 0,
+                  "a different controller gets a separate profile");
             auto second=candidate;second.Set("guid","different-controller");
             auto recovery=A::Select(mapped,{second},original.buttons,original.analogs,buttons,analogs);
             Check(recovery&&Common::ParamPackage(recovery->buttons[0]).Get("guid","")=="different-controller","disconnected saved controller replaced");

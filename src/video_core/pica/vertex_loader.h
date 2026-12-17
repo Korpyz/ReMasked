@@ -22,6 +22,9 @@ public:
     void LoadVertex(PAddr base_address, u32 index, u32 vertex, AttributeBuffer& input,
                     AttributeBuffer& input_default_attributes) const;
 
+    void LoadVertexAttribute(PAddr base_address, u32 vertex, u32 attribute, AttributeBuffer& input,
+                             const AttributeBuffer& input_default_attributes) const;
+
     template <typename T>
     void LoadAttribute(PAddr source_addr, u32 attrib, AttributeBuffer& out) const {
         const T* data = reinterpret_cast<const T*>(memory.GetPhysicalPointer(source_addr));

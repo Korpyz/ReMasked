@@ -54,6 +54,32 @@ template<class Buttons,class Analogs> bool Map(Settings::InputProfile& profile,
 inline bool SameDevice(const Common::ParamPackage& a,const Common::ParamPackage& b) {
     return a.Get("guid","")==b.Get("guid","")&&a.Get("port",0)==b.Get("port",0);
 }
+// A single connected pad can take over from a disconnected profile. Keep the
+// binding record for each pad so reconnecting it restores its own controls.
+inline bool UsesStandardPad(const Settings::InputProfile& profile, const Common::ParamPackage& pad) {
+    if (profile.maptype != Settings::InputMappingType::GuidPort)
+        return false;
+    for (const auto& stick : profile.analogs) {
+        const Common::ParamPackage binding(stick);
+        if (binding.Get("engine", "") != "sdl" || binding.Get("api", "") != "controller" ||
+            !SameDevice(binding, pad))
+            return false;
+    }
+    return true;
+}
+inline int SavedPadProfile(const std::vector<Settings::InputProfile>& profiles,
+                           const Common::ParamPackage& pad) {
+    int automatic = -1;
+    for (int i = static_cast<int>(profiles.size()) - 1; i >= 0; --i) {
+        if (!UsesStandardPad(profiles[i], pad))
+            continue;
+        if (profiles[i].name != "Controller (automatic)")
+            return i;
+        if (automatic < 0)
+            automatic = i;
+    }
+    return automatic;
+}
 template<class Buttons,class Analogs> bool Managed(const Settings::InputProfile& p,Buttons buttons,Analogs analogs) {
     if(p.name!="Controller (automatic)"||p.maptype!=Settings::InputMappingType::GuidPort)return false;
     auto candidate=Common::ParamPackage(p.buttons[Settings::NativeButton::A]);

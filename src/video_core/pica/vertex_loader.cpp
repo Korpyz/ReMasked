@@ -64,45 +64,52 @@ VertexLoader::~VertexLoader() = default;
 void VertexLoader::LoadVertex(PAddr base_address, u32 index, u32 vertex, AttributeBuffer& input,
                               AttributeBuffer& input_default_attributes) const {
     for (s32 i = 0; i < num_total_attributes; ++i) {
-        // Load the default attribute if we're configured to do so
-        if (vertex_attribute_is_default[i]) {
-            input[i] = input_default_attributes[i];
-            continue;
-        }
+        LoadVertexAttribute(base_address, vertex, i, input, input_default_attributes);
+    }
+}
 
-        // TODO(yuriks): In this case, no data gets loaded and the vertex
-        // remains with the last value it had. This isn't currently maintained
-        // as global state, however, and so won't work in Citra yet.
-        if (vertex_attribute_elements[i] == 0) {
-            LOG_ERROR(HW_GPU, "Vertex retension unimplemented");
-            continue;
-        }
+void VertexLoader::LoadVertexAttribute(PAddr base_address, u32 vertex, u32 i, AttributeBuffer& input,
+                                       const AttributeBuffer& input_default_attributes) const {
+    if (i >= static_cast<u32>(num_total_attributes))
+        return;
+    // Load the default attribute if we're configured to do so
+    if (vertex_attribute_is_default[i]) {
+        input[i] = input_default_attributes[i];
+        return;
+    }
 
-        // Load per-vertex data from the loader arrays
-        const PAddr source_addr =
-            base_address + vertex_attribute_sources[i] + vertex_attribute_strides[i] * vertex;
+    // TODO(yuriks): In this case, no data gets loaded and the vertex
+    // remains with the last value it had. This isn't currently maintained
+    // as global state, however, and so won't work in Citra yet.
+    if (vertex_attribute_elements[i] == 0) {
+        LOG_ERROR(HW_GPU, "Vertex retension unimplemented");
+        return;
+    }
 
-        switch (vertex_attribute_formats[i]) {
-        case PipelineRegs::VertexAttributeFormat::BYTE:
-            LoadAttribute<s8>(source_addr, i, input);
-            break;
-        case PipelineRegs::VertexAttributeFormat::UBYTE:
-            LoadAttribute<u8>(source_addr, i, input);
-            break;
-        case PipelineRegs::VertexAttributeFormat::SHORT:
-            LoadAttribute<s16>(source_addr, i, input);
-            break;
-        case PipelineRegs::VertexAttributeFormat::FLOAT:
-            LoadAttribute<f32>(source_addr, i, input);
-            break;
-        }
+    // Load per-vertex data from the loader arrays
+    const PAddr source_addr =
+        base_address + vertex_attribute_sources[i] + vertex_attribute_strides[i] * vertex;
 
-        // Default attribute values set if array elements have < 4 components. This
-        // is *not* carried over from the default attribute settings even if they're
-        // enabled for this attribute.
-        for (u32 comp = vertex_attribute_elements[i]; comp < 4; comp++) {
-            input[i][comp] = comp == 3 ? f24::One() : f24::Zero();
-        }
+    switch (vertex_attribute_formats[i]) {
+    case PipelineRegs::VertexAttributeFormat::BYTE:
+        LoadAttribute<s8>(source_addr, i, input);
+        break;
+    case PipelineRegs::VertexAttributeFormat::UBYTE:
+        LoadAttribute<u8>(source_addr, i, input);
+        break;
+    case PipelineRegs::VertexAttributeFormat::SHORT:
+        LoadAttribute<s16>(source_addr, i, input);
+        break;
+    case PipelineRegs::VertexAttributeFormat::FLOAT:
+        LoadAttribute<f32>(source_addr, i, input);
+        break;
+    }
+
+    // Default attribute values set if array elements have < 4 components. This
+    // is *not* carried over from the default attribute settings even if they're
+    // enabled for this attribute.
+    for (u32 comp = vertex_attribute_elements[i]; comp < 4; comp++) {
+        input[i][comp] = comp == 3 ? f24::One() : f24::Zero();
     }
 }
 

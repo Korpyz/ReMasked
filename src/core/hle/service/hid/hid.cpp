@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#ifdef ENABLE_MM3D_GAME_FOLDER
+#include "mm3d/desktop_motion.h"
+#endif
 #include <algorithm>
 #ifdef ENABLE_MM3D_GAME_FOLDER
 #include "mm3d/diagnostics.h"
@@ -138,7 +141,11 @@ void Module::LoadInputDevices() {
     circle_pad = Input::CreateDevice<Input::AnalogDevice>(
         Settings::values.current_input_profile.analogs[Settings::NativeAnalog::CirclePad]);
     motion_device = Input::CreateDevice<Input::MotionDevice>(
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        MM3D::DesktopMotion::Binding(Settings::values.current_input_profile));
+#else
         Settings::values.current_input_profile.motion_device);
+#endif
     touch_device = Input::CreateDevice<Input::TouchDevice>(
         Settings::values.current_input_profile.touch_device);
     if (Settings::values.current_input_profile.use_touchpad &&
@@ -158,6 +165,10 @@ void Module::LoadInputDevices() {
 void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
 
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    if (MM3D::DesktopMotion::reload.exchange(false))
+        ReloadInputDevices();
+#endif
     if (is_device_reload_pending.exchange(false))
         LoadInputDevices();
 
@@ -460,6 +471,11 @@ void Module::UpdateGyroscopeCallback(std::uintptr_t user_data, s64 cycles_late) 
         Common::Vec3<float> gyro;
         std::tie(std::ignore, gyro) = motion_device->GetStatus();
         double stretch = system.perf_stats->GetLastFrameTimeScale();
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        gyro *= MM3D::DesktopMotion::sensitivity.load();
+        if (MM3D::DesktopMotion::invert_y.load()) gyro.x = -gyro.x;
+        if (MM3D::DesktopMotion::invert_x.load()) { gyro.y = -gyro.y; gyro.z = -gyro.z; }
+#endif
         gyro *= gyroscope_coef * static_cast<float>(stretch);
         gyroscope_entry.x = static_cast<s16>(gyro.x);
         gyroscope_entry.y = static_cast<s16>(gyro.y);

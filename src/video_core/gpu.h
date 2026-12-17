@@ -91,6 +91,14 @@ public:
         return *right_eye_disabler;
     }
 
+    s64 VBlankTicks() const {
+        return vblank_ticks;
+    }
+
+    void EnableDoubleRefresh() {
+        vblank_ticks = FRAME_TICKS / 2;
+    }
+
     void ApplyPerProgramSettings(u64 program_ID);
 
     /// Recreates the renderer (for GL context reset in libretro)
@@ -100,6 +108,8 @@ public:
     void ReleaseRenderer();
 
 private:
+    s64 vblank_ticks = FRAME_TICKS;
+
     void SubmitCmdList(u32 index);
 
     // Interrupt index must be 0 or 1 to signal the relative PSC interrupt.

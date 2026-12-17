@@ -68,6 +68,12 @@ struct Settings {
     bool controller_neutral_item_prompts = true;
     bool fix_bloom = true;
     bool disable_fog = false;
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    int desktop_motion_source = 0;
+    float desktop_gyro_sensitivity = 1.f;
+    bool desktop_invert_aim_x = false, desktop_invert_aim_y = false;
+#endif
+    bool native_120fps = false;
     bool interpolation_60fps = true;
     bool interpolation_cpu_vertices = true;
     bool classic_saving = false;

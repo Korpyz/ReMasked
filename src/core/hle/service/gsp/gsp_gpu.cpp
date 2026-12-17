@@ -477,8 +477,8 @@ void GSP_GPU::SignalInterruptForThread(InterruptId interrupt_id, u32 thread_id, 
 #endif
 
         if (perf_recorder.IsEnabled()) {
-            constexpr u64 nanoseconds_per_frame = static_cast<u64>(
-                ((static_cast<double>(VideoCore::FRAME_TICKS) / BASE_CLOCK_RATE_ARM11) * 1e9));
+            const u64 nanoseconds_per_frame = static_cast<u64>(
+                ((static_cast<double>(system.GPU().VBlankTicks()) / BASE_CLOCK_RATE_ARM11) * 1e9));
 
             perf_recorder.UpdateTime(interrupt_id, nanoseconds_per_frame);
         }
