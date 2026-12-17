@@ -165,7 +165,7 @@ template<class M, class R> void Death(M& m, R& r, bool remove_rupees) {
     // This STRH is reached only after the native seven-bottle fairy scan fails.
     // Pits/void respawns and successful fairy revivals never reach this site.
     if (remove_rupees && PlayContext(m, r[6]) && r[0] == r[6] + 0x8600 &&
-        r[1] == 1 && Half(m, Health) == 0)
+        r[1] == 1 && Half(m, Health) == 0u)
         ClearWallet(m);
     StoreHalf(m, r[0] + 0xac, r[1]); // displaced STRH r1,[r0,#0xac]
 }

@@ -154,7 +154,7 @@ struct Hook {
             if(!Owns(m,r[4])||r[1]!=0x14)return;
             // Reuse native inverted-song Yes/No cleanup, but never its speed
             // writes. The following Yes hook redirects into the time jump.
-            if(m.Read(window+0x430)!=0) {Reset();r[15]=0x604560;}
+            if(m.Read(window+0x430)!=0u) {Reset();r[15]=0x604560;}
             else r[15]=0x60451c;
             break;
         }
