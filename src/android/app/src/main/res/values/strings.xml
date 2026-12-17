@@ -1124,4 +1124,5 @@
 
     <string name="dekui_settings">Dekui settings</string>
     <string name="dekui_settings_save_failed">Could not save Dekui settings. Check available storage and folder access.</string>
+    <string name="remasked_texture_folder_unavailable">Couldn’t open the selected texture folder. Reconnect its storage, choose the folder again, or turn off Use custom textures, then start the game.</string>
 </resources>

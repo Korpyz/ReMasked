@@ -247,7 +247,6 @@ class DekuiLaunchActivity : AppCompatActivity() {
         org.citra.citra_emu.features.settings.model.Settings().loadSettings()
         if (org.citra.citra_emu.features.settings.model.BooleanSetting.CUSTOM_TEXTURES.boolean && !DekuiTextureStorage.readable()) {
             openSettings("Graphics")
-            status.text = "Texture folder is unavailable. Reconnect storage or choose the folder again."
             return
         }
         startActivity(Intent(this,EmulationActivity::class.java).apply {

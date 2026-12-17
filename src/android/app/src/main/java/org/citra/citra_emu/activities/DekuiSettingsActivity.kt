@@ -566,6 +566,11 @@ class DekuiSettingsActivity : AppCompatActivity() {
     }
 
     private fun graphics() {
+        if (BooleanSetting.CUSTOM_TEXTURES.boolean && !DekuiTextureStorage.readable()) {
+            val warning = menu.text(getString(R.string.remasked_texture_folder_unavailable))
+            warning.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            menu.add(warning)
+        }
         section("Display")
         val aspectValues = listOf(0, 2, 1, 3, 5)
         val secondaryEnabled = BooleanSetting.ENABLE_SECONDARY_DISPLAY
