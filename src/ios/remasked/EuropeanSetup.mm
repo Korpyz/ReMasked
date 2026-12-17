@@ -278,12 +278,23 @@ NSData* UpdateButtonCells(NSData* original, NSData* artwork, bool updateButtons)
         const auto* oldBytes = static_cast<const uint8_t*>(oldPixels.bytes);
         const auto* newBytes = static_cast<const uint8_t*>(newPixels.bytes);
         struct Cell { size_t x, y, width, height; };
+        constexpr Cell shoulder{2176, 1152, 512, 256};
         constexpr Cell cells[] = {
             {193 * 8, 8, 26 * 8, 26 * 8},     // Idle cross
             {40 * 8, 40 * 8, 26 * 8, 26 * 8}, // Cross with Tatl's red dot
-            {60, 0, 312, 312}, {380, 0, 312, 312}, {2176, 1152, 512, 256},
+            shoulder, {60, 0, 312, 312}, {380, 0, 312, 312},
         };
-        const size_t cellCount = updateButtons ? std::size(cells) : 2;
+        size_t cellCount = updateButtons ? std::size(cells) : 2;
+        if (!updateButtons && oldScale == 1) {
+            // The aliases may have distinct artwork outside the button cells.
+            // Migrate the known stock shoulder while retaining custom artwork.
+            auto previousShoulder = [NSMutableData dataWithCapacity:shoulder.width * shoulder.height * 4];
+            for (size_t y = shoulder.y; y < shoulder.y + shoulder.height; ++y)
+                [previousShoulder appendBytes:oldBytes + y * stride + shoulder.x * 4
+                                       length:shoulder.width * 4];
+            if ([Hash(previousShoulder) isEqual:@"89df20be3d6b7898f8e3223270f8145890a09a6c077eecd465f9f7c23bf91a10"])
+                cellCount = 3;
+        }
         bool unchanged = oldScale == 1;
         for (size_t i = 0; unchanged && i < cellCount; ++i) {
             const auto& cell = cells[i];
@@ -353,7 +364,8 @@ void RefreshInstalledHudButtons(NSURL* dataRoot, NSURL* resources) {
             NSArray<NSString*>* previousShared = @[
                 @"389ebce50dd85df917d899ca8d150de42c3f78dec213e2b1754218251431736b",
                 @"4c60d2cb70d0729a7b805e8a73cffb5a9d22720d8bd73dde9d5c9efecfbdeb7d",
-                @"1247bafff49f09367bf3d58fb322e555c124aa92542bae5a69bf24836a8cdfb1"
+                @"1247bafff49f09367bf3d58fb322e555c124aa92542bae5a69bf24836a8cdfb1",
+                @"82f0ec573259edce30df2f0077baaafe7a521e1b46623647cb580c6847381f7d"
             ];
             const bool updateShared = existing && [previousShared containsObject:Hash(existing)];
             NSArray<NSString*>* previousLocal = @[
