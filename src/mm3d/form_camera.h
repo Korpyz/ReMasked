@@ -29,6 +29,15 @@ template<class M> bool CodeMatches(M& m) {
         if(m.Read(at)!=word)return false;
     return CameraLive::ChangeModeCodeMatches(m)&&CameraLive::DialogueCameraCodeMatches(m);
 }
+template<class M> std::optional<U32> NormalParams(M& m,U32 state) {
+    if(state==0||state>=0x5b)return {};
+    const auto modes=m.Read(0x667894+state*12+8);
+    if(!modes||!*modes)return {};
+    const auto info=m.Read(*modes),params=m.Read(*modes+4);
+    // NORMAL1/NORMAL3 have tagged minimum and maximum radius parameters.
+    if(!info||(*info!=0xa0002&&*info!=0xa0018)||!params||!*params)return {};
+    return params;
+}
 struct Hook {
     U32 camera=0,player=0,form=0;
     float radius=0;
@@ -96,7 +105,16 @@ struct Hook {
         const U32 cam=regs[0];regs[4]=cam; // displaced MOV
         const auto target=Target(m,cam,true);auto mode=m.Read(cam+0x158),phase=m.Read(cam+0x170);
         if(!target||!mode||(*mode&65535)!=31||!phase){*this={};return;}
-        if(release_target&&(*phase&8))m.Write(cam+0x170,*phase&~8u);
+        if(*phase&8) {
+            // A scripted camera may leave a target behind without a ChangeMode
+            // notification. Only clear it on the first main gameplay update.
+            const auto flags=m.Read((*target)[0]+0x11db0);
+            const bool stale_target=(*phase>>16)==0 && m.Read(cam+0xa0)==cam-0x408 &&
+                m.Read(cam+0xbc).value_or(0)!=0 && m.Read((*target)[0]+0xdfc)==0u &&
+                flags && !(*flags&0x828000) &&
+                NormalParams(m,m.Read(cam+0x154).value_or(0)>>16).has_value();
+            if(release_target||stale_target)m.Write(cam+0x170,*phase&~8u);
+        }
         release_target=false;
         // Deku shares stale lock-on flags (e.g. the Clock Town dog), but its
         // native walking radius and separate flower-flight orbit stay intact.
@@ -147,15 +165,6 @@ struct ArrivalLens {
     U32 camera=0,player=0,form=0,setting=0,last_bits=0;
     float target=0,radius=0,radius_target=0;
     bool active=false,close_return=false;
-    template<class M> std::optional<U32> NormalParams(M& m,U32 state) {
-        if(state==0||state>=0x5b)return {};
-        const auto modes=m.Read(0x667894+state*12+8);
-        if(!modes||!*modes)return {};
-        const auto info=m.Read(*modes),params=m.Read(*modes+4);
-        // NORMAL1/NORMAL3: ten tagged parameters, maximum radius at2, FOV at7.
-        if(!info||(*info!=0xa0002&&*info!=0xa0018)||!params||!*params)return {};
-        return params;
-    }
     template<class M> std::optional<float> NormalFov(M& m,U32 state) {
         const auto params=NormalParams(m,state);if(!params)return {};
         const auto fov=m.Read(*params+7*4);
@@ -164,16 +173,18 @@ struct ArrivalLens {
         if(value<30||value>=60)return {};
         return value;
     }
-    template<class M> std::optional<float> NormalRadius(M& m,U32 state,U32 actor,U32 f) {
+    template<class M> std::optional<float> NormalRadius(M& m,U32 state,U32 actor,U32 f,
+                                                       bool minimum=false) {
         const auto params=NormalParams(m,state);if(!params)return {};
-        const auto maximum=m.Read(*params+8),flags1=m.Read(actor+0x11db0),flags3=m.Read(actor+0x11db8);
-        if(!maximum||(*maximum>>16)!=2||!flags1||!flags3)return {};
+        const U32 tag=minimum?1:2;
+        const auto distance=m.Read(*params+4*tag),flags1=m.Read(actor+0x11db0),flags3=m.Read(actor+0x11db8);
+        if(!distance||(*distance>>16)!=tag||!flags1||!flags3)return {};
         // Native Player_GetHeight (Restoration1F2E1C), then NORMAL1/3 scaling:
         // height * .01 * (.8 - (68 / height) * -.2).
         float height=f==1?((*flags3&0x1000)?34.f:80.f):f==2?74.f:f==3?36.f:f==4?44.f:0.f;
         if(height==0||(*flags1&0x800000))return {}; // mounted camera is separate
         const float scale=height*.01f*(.8f-(68.f/height)*-.2f);
-        const float result=float(*maximum&65535)*scale;
+        const float result=float(*distance&65535)*scale;
         if(result<30||result>1000)return {};
         return result;
     }
@@ -248,7 +259,7 @@ struct ArrivalLens {
 // a guessed distance or start a second interpolation on top of the game.
 struct EntryRecoveryOrbit {
     U32 camera=0,player=0,form=0;
-    bool pending=false,active=false;
+    bool pending=false,active=false,aim_return=false;
     template<class M> bool Owned(M& m,U32 cam) {
         Hook validator;const auto identity=validator.Target(m,cam);
         const auto game=m.Read(cam+0xa0);
@@ -266,6 +277,7 @@ struct EntryRecoveryOrbit {
             // The hook runs before ChangeMode: TALK/FIRSTPERSON is still visible here,
             // even when the requested FREECAMERA handler runs later as31.
             camera=cam;player=(*identity)[0];form=(*identity)[1];pending=true;active=false;
+            aim_return=aiming;
             return;
         }
         if(!Owned(m,cam)){*this={};return;}
@@ -293,6 +305,74 @@ struct EntryRecoveryOrbit {
         return active;
     }
 };
+
+// Track the form of the player who owns the published view. A transformation
+// can change forms under a subcamera without requesting a new main-camera mode.
+struct FormHandoff {
+    U32 game=0,scene=0,player=0,form=0;
+    bool pending=false;
+
+    template<class M> void Observe(M& m,U32 projection) {
+        if(m.Read(CameraLive::CameraPointer)!=projection)return;
+        const auto context=m.Read(0x72f5c0);
+        const auto current=context&&*context?m.Read(*context+0x16c):std::optional<U32>{};
+        if(!current||!*current){*this={};return;}
+        const auto room=m.Read(*current+0x148),indices=m.Read(*current+0xa78);
+        if(!room||!indices||(*indices>>16)>3){*this={};return;}
+        const U32 index=*indices>>16;
+        const auto type=m.Read(*current+0x13c),actor=m.Read(*current+0x20dc);
+        if(!type||((*type>>8)&255)!=4||!actor||!*actor){*this={};return;}
+        const auto id=m.Read(*actor),form_word=m.Read(*actor+0x1fc);
+        if(!id||(*id&0xffffff)!=0x020000||!form_word||
+           (!SupportedForm(*form_word>>24)&&(*form_word>>24)!=3)){*this={};return;}
+        const U32 actor_form=*form_word>>24;
+        const U32 scene_id=*room&65535;
+        if(game!=*current||scene!=scene_id||player!=*actor)pending=false;
+        else if(form!=actor_form)pending=true;
+        game=*current;scene=scene_id;player=*actor;form=actor_form;
+        // Give the native NORMAL camera a chance to finish on its own.
+        if(pending&&!index) {
+            const U32 cam=game+0x408;
+            const auto state=m.Read(cam+0x154),phase=m.Read(cam+0x170);
+            const auto distance=m.Read(cam+0xf0),mode=m.Read(cam+0x158);
+            if(state&&phase&&(*phase>>16)==1&&mode&&(*mode&65535)==0&&distance) {
+                ArrivalLens normal;
+                const auto minimum=normal.NormalRadius(m,*state>>16,player,form,true);
+                if(minimum&&std::bit_cast<float>(*distance)>=*minimum)pending=false;
+            }
+        }
+    }
+
+    template<class M> bool Take(M& m,U32 cam,U32 actor,U32 actor_form) {
+        if(!pending||cam!=game+0x408||actor!=player||actor_form!=form||
+           (m.Read(game+0x148).value_or(~0u)&65535)!=scene)return false;
+        pending=false;
+        return true;
+    }
+};
+
+// A first-person or transformation view can leave a short radius even when
+// normal movement has resumed. Restore the native orbit before wall collision.
+// The distance slider is applied by the existing radius hook afterwards.
+template<class M> bool RestoreGameplayRadius(M& m,U32 cam,Hook& orbit,float distance_factor) {
+    Hook validator;
+    const auto identity=validator.Target(m,cam);
+    const auto state=m.Read(cam+0x154),phase=m.Read(cam+0x170);
+    if(!identity||!state||!phase||(*phase&8)||m.Read(cam+0xa0)!=cam-0x408||
+       m.Read((*identity)[0]+0xdfc)!=0u||
+       (m.Read((*identity)[0]+0x11db0).value_or(~0u)&0x828000))return false;
+    ArrivalLens normal;
+    const auto minimum=normal.NormalRadius(m,*state>>16,(*identity)[0],(*identity)[1],true);
+    const auto maximum=normal.NormalRadius(m,*state>>16,(*identity)[0],(*identity)[1]);
+    const auto current=m.Read(cam+0xf0);
+    if(!minimum||!maximum||!current)return false;
+    const float radius=std::bit_cast<float>(*current);
+    if(!std::isfinite(radius)||radius<0||radius>=*minimum*distance_factor||*minimum>*maximum)
+        return false;
+    orbit.camera=cam;orbit.player=(*identity)[0];orbit.form=(*identity)[1];
+    orbit.radius=*maximum;orbit.saved=true;
+    return true;
+}
 
 // Ocarina's ITEM1 subcamera copies its lens back to the main camera, even
 // when the main camera resumes an already-initialized FREECAMERA session.

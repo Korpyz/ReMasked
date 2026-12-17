@@ -144,6 +144,7 @@ public:
     MM3D::FormCamera::OcarinaReturnLens ocarina_return_lens;
     MM3D::FormCamera::DekuFreeCamera deku_free_camera;
     MM3D::FormCamera::EntryRecoveryOrbit entry_recovery_orbit;
+    MM3D::FormCamera::FormHandoff form_handoff;
     unsigned form_trace_count=0,form_projection_count=0;
     float form_last_native=-1.f,form_last_output=-1.f,form_last_radius=-1.f;
     u32 form_last_mode=~0u;
@@ -1491,8 +1492,17 @@ public:
                 void Write(u32 at,u32 word){memory.Write32(at,word);}} guest{memory};
             auto& regs=parent.jit->Regs();
             if(swi==MM3D::FormCamera::EntrySVC) {
+                const auto identity=form_camera.Target(guest,regs[0]);
+                const bool changed_form=identity&&form_handoff.Take(guest,regs[0],
+                    (*identity)[0],(*identity)[1]);
                 const bool native_entry_orbit=entry_recovery_orbit.Native(guest,regs[0]);
-                form_camera.Entry(guest,regs,native_entry_orbit);
+                form_camera.Entry(guest,regs,native_entry_orbit||changed_form);
+                if((changed_form||(native_entry_orbit&&entry_recovery_orbit.aim_return))&&
+                   MM3D::FormCamera::RestoreGameplayRadius(guest,regs[0],form_camera,
+                       MM3D::CameraDistance::Factor(MM3D::CameraDistance::multiplier.load()))) {
+                    entry_recovery_orbit={};
+                    camera_distance_orbit={};
+                }
                 const auto deku_lens_before=guest.Read(regs[0]+0x110).value_or(0);
                 deku_free_camera.Step(guest,regs[0]);
                 if(MM3D::FormCamera::diagnostics.load()) {
@@ -1613,6 +1623,7 @@ public:
             const u32 native=memory.Read32(parent.jit->Regs()[4]+0x18);
             struct CameraMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
             const auto projection=parent.jit->Regs()[4];
+            form_handoff.Observe(guest,projection);
             const float configured=MM3D::CameraLive::ConfiguredFov(guest,projection);
             const auto output=MM3D::CameraLive::ProjectionValue(native,configured);
             parent.jit->ExtRegs()[0]=output;

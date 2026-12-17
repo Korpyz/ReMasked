@@ -100,8 +100,48 @@ static void DoorEntryChecks() {
         }
     }
 }
+static void ScriptedHandoffChecks() {
+    constexpr U32 context=0x900000,game=0xa00000,player=0xb00000,cam=game+0x408;
+    constexpr U32 modes=0xc00000,params=0xd00000,projection=0xe00000,stack=0xf00000;
+    Memory m;
+    m.words={{0x72f5c0,context},{context+0x16c,game},{game+0x13c,0x400},
+        {game+0x148,42},{game+0xa78,0},{game+0x20dc,player},{cam+0xa0,game},
+        {cam+0xa4,player},{cam+0xbc,0x100000},{cam+0x170,8},{cam+0x158,31},
+        {cam+0x154,50u<<16},{cam+0xf0,std::bit_cast<U32>(40.f)},{player,0x20000},
+        {player+0x1fc,4u<<24},{player+0xdfc,0},{player+0x11db0,0},{player+0x11db8,0},
+        {0x667894+50*12+8,modes},{modes,0xa0002},{modes+4,params},
+        {params+4,0x10078},{params+8,0x2012c},{stack,std::bit_cast<U32>(40.f)},
+        {MM3D::CameraLive::CameraPointer,projection}};
+    std::array<U32,16> regs{};regs[0]=cam;regs[13]=stack;
+    Hook orbit;
+    orbit.Entry(m,regs,true);
+    assert(m.words[cam+0x170]==0);
+    assert(RestoreGameplayRadius(m,cam,orbit,1.f));
+    orbit.Radius(m,regs);
+    assert(std::abs(std::bit_cast<float>(m.words[stack])-146.4f)<.01f);
+    m.words[cam+0x170]=8;m.words[player+0xdfc]=0x100000;
+    orbit.Entry(m,regs,true);
+    assert(m.words[cam+0x170]==8&&!RestoreGameplayRadius(m,cam,orbit,1.f));
+    m.words[player+0xdfc]=0;m.words[cam+0x170]=0;
+    m.words[cam+0xf0]=std::bit_cast<U32>(40.f);
+    assert(!RestoreGameplayRadius(m,cam,orbit,.5f));
+
+    FormHandoff handoff;
+    handoff.Observe(m,projection);
+    m.words[game+0xa78]=1u<<16;
+    handoff.Observe(m,projection);
+    assert(!handoff.pending); // Same form in the Ocarina subcamera.
+    m.words[player+0x1fc]=2u<<24;
+    handoff.Observe(m,projection);
+    assert(handoff.pending);
+    assert(!handoff.Take(m,cam+0x198,player,2));
+    m.words[game+0xa78]=0;
+    assert(handoff.Take(m,cam,player,2));
+    assert(!handoff.Take(m,cam,player,2));
+}
 int main(int argc,char** argv){
     DoorEntryChecks();
+    ScriptedHandoffChecks();
     Memory m;Hook hook;const U32 context=0x900000,game=0xa00000,player=0xb00000,cam=game+0x408,stack=0xc00000;
     m.words[0x72f5c0]=context;m.words[context+0x16c]=game;
     m.words[game+0x13c]=0x400;m.words[game+0xa78]=0;
