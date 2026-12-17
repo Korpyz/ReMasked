@@ -556,4 +556,8 @@ endif()
 
 if (ENABLE_MM3D_PRESENTATION)
     target_link_libraries(citra_core PRIVATE json-headers)
+    if (MSVC AND ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE))
+        set_source_files_properties(arm/dynarmic/arm_dynarmic.cpp PROPERTIES
+            COMPILE_OPTIONS "/wd4456;/wd4459")
+    endif()
 endif()

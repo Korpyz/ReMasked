@@ -43,7 +43,7 @@ template<class M,class R> bool Handle(M& m,R& r) {
     const auto ui=m.Read(0x72f5c0),main=m.Read(0x656b04),current=m.Read(0x72f5c4);
     const auto state=m.Read(game+0x13c),held=m.Read(game+0x30),pressed=m.Read(game+0x34);
     if(!game||(game&3)||!ui||!*ui||m.Read(*ui+0x16c)!=game||
-       !main||!*main||current!=main||m.Read(0x72f5c8)!=0||
+       !main||!*main||current!=main||m.Read(0x72f5c8)!=0u||
        !state||(*state&0xffff)!=0x0402||!held||!pressed||
        !(*held&0x8000)||!(*pressed&4))return false;
     HudAdjustments::ToggleMinimap();

@@ -265,7 +265,7 @@ struct Hook {
                 // we omit, then let its normal finished path clean up next tick.
                 const auto player=m.Read(r[6]+0x20dc);
                 if(player&&*player>=0x100000&&*player<=0x3ffe0000&&!(*player&3)&&
-                   m.Read(*player+0xe14)==0x22d06c&&m.Read(*player+0x11dd0)==r[4]) {
+                   m.Read(*player+0xe14)==0x22d06cu&&m.Read(*player+0x11dd0)==r[4]) {
                     quiet_owl=r[4];quiet_play=r[6];quiet_player=*player;
                 }
                 r[0]=OwlSword::Idle;r[5]=0;r[15]=0x577adc;
