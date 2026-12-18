@@ -28,7 +28,7 @@ if qt_bins:
     test_env['PATH'] = os.pathsep.join(qt_bins + [test_env.get('PATH', '')])
 if qt_plugins:
     test_env['QT_PLUGIN_PATH'] = os.pathsep.join(qt_plugins)
-run('cmake', '--build', str(build), '--parallel', '4', env=test_env)
+run('cmake', '--build', str(build), '--parallel', '4')
 run('ctest', '--test-dir', str(build), '-C', 'Release', '--output-on-failure', env=test_env)
 run('cmake', '--build', str(build), '--target', 'bundle', '--parallel', '4')
 # Qt's shared libraries use the Microsoft runtime even when the app is static.

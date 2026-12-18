@@ -170,8 +170,14 @@ if (BUNDLE_TARGET_EXECUTE)
                 EXECUTABLES ${original_executable_path}
                 RESOLVED_DEPENDENCIES_VAR resolved_deps
                 UNRESOLVED_DEPENDENCIES_VAR unresolved_deps
+                CONFLICTING_DEPENDENCIES_PREFIX conflicting_deps
                 DIRECTORIES ${bundle_library_paths}
                 POST_EXCLUDE_REGEXES ".*system32.*")
+
+        foreach (conflict_name IN LISTS conflicting_deps_FILENAMES)
+            list(GET conflicting_deps_${conflict_name} 0 chosen_dep)
+            list(APPEND resolved_deps "${chosen_dep}")
+        endforeach()
 
         if (WIN32)
             # Same directory since we don't have rpath.
@@ -184,8 +190,13 @@ if (BUNDLE_TARGET_EXECUTE)
         if (resolved_deps)
             file(MAKE_DIRECTORY ${lib_dir})
             foreach (lib_file IN LISTS resolved_deps)
-                message(STATUS "Bundling library ${lib_file}")
-                symlink_safe_copy("${lib_file}" "${lib_dir}")
+                get_filename_component(lib_name "${lib_file}" NAME)
+                file(REAL_PATH "${lib_file}" real_src)
+                file(REAL_PATH "${lib_dir}/${lib_name}" real_dst)
+                if (NOT real_src STREQUAL real_dst)
+                    message(STATUS "Bundling library ${lib_file}")
+                    symlink_safe_copy("${lib_file}" "${lib_dir}")
+                endif()
             endforeach()
         endif()
 
