@@ -304,7 +304,7 @@ endif()
 create_target_directory_groups(citra_qt)
 
 target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
-if(ENABLE_MM3D_GAME_FOLDER)
+if((APPLE OR WIN32) AND ENABLE_MM3D_GAME_FOLDER)
     target_link_libraries(citra_qt PRIVATE Qt6::Network)
 endif()
 target_link_libraries(citra_qt PRIVATE Boost::boost nihstro-headers Qt6::Widgets Qt6::Multimedia Qt6::Concurrent)

@@ -423,7 +423,7 @@ if (ENABLE_QT)
     endif()
 
     find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Concurrent)
-    if (ENABLE_MM3D_GAME_FOLDER)
+    if ((APPLE OR WIN32) AND ENABLE_MM3D_GAME_FOLDER)
         find_package(Qt6 REQUIRED COMPONENTS Network)
     endif()
 

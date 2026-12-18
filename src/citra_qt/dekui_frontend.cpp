@@ -57,9 +57,11 @@
 #include "mm3d/high_refresh.h"
 #include <QCryptographicHash>
 #include <QEventLoop>
+#ifndef Q_OS_LINUX
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#endif
 #endif
 #include "common/param_package.h"
 #include "common/scm_rev.h"
@@ -143,10 +145,58 @@ QString PrepareHighRefresh() {
     QFile cached(path);
     if (cached.size() == 3184 && cached.open(QIODevice::ReadOnly) && valid(cached.readAll()))
         return {};
-    QNetworkAccessManager network;
-    QNetworkRequest request(QUrl(QStringLiteral("https://raw.githubusercontent.com/rfandango/azahar-rf/"
+    const QString url = QStringLiteral("https://raw.githubusercontent.com/rfandango/azahar-rf/"
         "b4888ba34c3a467da1d7a93e68283dd5f1605312/src/android/app/src/main/assets/"
-        "bundled_mods/0004000000125500/fps120/code_pr.ips")));
+        "bundled_mods/0004000000125500/fps120/code_pr.ips");
+    QByteArray bytes;
+#ifdef Q_OS_LINUX
+    // Avoid loading Qt's OpenSSL 3 plugin into a process that statically links LibreSSL.
+    auto fetch = [](const QString& program, const QStringList& args, QByteArray& out, QString& err) -> bool {
+        QProcess proc;
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.remove(QStringLiteral("LD_LIBRARY_PATH"));
+        env.remove(QStringLiteral("LD_PRELOAD"));
+        env.remove(QStringLiteral("OPENSSL_CONF"));
+        env.remove(QStringLiteral("OPENSSL_MODULES"));
+        proc.setProcessEnvironment(env);
+        QEventLoop loop;
+        QObject::connect(&proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &loop, &QEventLoop::quit);
+        QObject::connect(&proc, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
+        proc.start(program, args);
+        if (!proc.waitForStarted(3000)) {
+            err = proc.errorString();
+            return false;
+        }
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &proc, &QProcess::kill);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(20000);
+        if (proc.state() != QProcess::NotRunning)
+            loop.exec(QEventLoop::ExcludeUserInputEvents);
+        if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+            const auto stderr_text = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+            err = stderr_text.isEmpty() ? proc.errorString() : stderr_text;
+            return false;
+        }
+        out = proc.readAllStandardOutput();
+        return true;
+    };
+    QString download_error;
+    if (!fetch(QStringLiteral("curl"),
+               {QStringLiteral("-fsSL"), QStringLiteral("--connect-timeout"), QStringLiteral("10"),
+                QStringLiteral("--max-time"), QStringLiteral("15"), url},
+               bytes, download_error) &&
+        !fetch(QStringLiteral("python3"),
+               {QStringLiteral("-c"),
+                QStringLiteral("import sys, urllib.request; sys.stdout.buffer.write(urllib.request.urlopen(sys.argv[1], timeout=15).read())"),
+                url},
+               bytes, download_error)) {
+        return QStringLiteral("Could not download the 120 FPS patch. ") + download_error;
+    }
+#else
+    QNetworkAccessManager network;
+    QNetworkRequest request{QUrl(url)};
     request.setTransferTimeout(15000);
     auto* reply = network.get(request);
     QEventLoop loop;
@@ -154,7 +204,8 @@ QString PrepareHighRefresh() {
     loop.exec(QEventLoop::ExcludeUserInputEvents);
     if (reply->error() != QNetworkReply::NoError)
         return QStringLiteral("Could not download the 120 FPS patch. ") + reply->errorString();
-    const auto bytes = reply->readAll();
+    bytes = reply->readAll();
+#endif
     if (!valid(bytes))
         return QStringLiteral("The downloaded 120 FPS patch failed verification.");
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -801,33 +852,35 @@ class SettingsDialog final : public QDialog {
             mode = 3;
 #endif
         Choice(QStringLiteral("Frame rate"), modes, mode, [this, mode](int v) {
+                   QTimer::singleShot(0, this, [this, mode, v] {
 #ifdef ENABLE_MM3D_GAME_FOLDER
-                   if (v == 3 || mode == 3) {
-                       const QString error = running ? QStringLiteral("Quit to the launcher to change 120 FPS mode.")
-                                                     : v == 3 ? PrepareHighRefresh() : QString{};
-                       if (!error.isEmpty()) {
-                           QMessageBox::information(this, QStringLiteral("Frame rate"), error);
-                           Render();
-                           return;
+                       if (v == 3 || mode == 3) {
+                           const QString error = running ? QStringLiteral("Quit to the launcher to change 120 FPS mode.")
+                                                         : v == 3 ? PrepareHighRefresh() : QString{};
+                           if (!error.isEmpty()) {
+                               QMessageBox::information(this, QStringLiteral("Frame rate"), error);
+                               Render();
+                               return;
+                           }
                        }
-                   }
 #endif
-                   const bool interpolate = v == 1 || v == 2;
-                   QJsonObject changes{{QStringLiteral("interpolation_60fps"), interpolate},
-                                       {QStringLiteral("interpolation_cpu_vertices"), v != 2}};
+                       const bool interpolate = v == 1 || v == 2;
+                       QJsonObject changes{{QStringLiteral("interpolation_60fps"), interpolate},
+                                           {QStringLiteral("interpolation_cpu_vertices"), v != 2}};
 #ifdef ENABLE_MM3D_GAME_FOLDER
-                   changes.insert(QStringLiteral("native_120fps"), v == 3);
+                       changes.insert(QStringLiteral("native_120fps"), v == 3);
 #endif
-                   SetValues(changes);
-                   if (interpolate || v == 3) {
-                       QSettings ini(DesktopImport::NativeSettingsPath(), QSettings::IniFormat);
-                       ini.setValue(QStringLiteral("Renderer/use_vsync"), true);
-                       ini.setValue(QStringLiteral("Renderer/use_vsync/default"), false);
-                       ini.setValue(QStringLiteral("Renderer/use_hw_shader"), v >= 2);
-                       ini.setValue(QStringLiteral("Renderer/use_hw_shader/default"), false);
-                       ini.sync();
-                   }
-                   Render();
+                       SetValues(changes);
+                       if (interpolate || v == 3) {
+                           QSettings ini(DesktopImport::NativeSettingsPath(), QSettings::IniFormat);
+                           ini.setValue(QStringLiteral("Renderer/use_vsync"), true);
+                           ini.setValue(QStringLiteral("Renderer/use_vsync/default"), false);
+                           ini.setValue(QStringLiteral("Renderer/use_hw_shader"), v >= 2);
+                           ini.setValue(QStringLiteral("Renderer/use_hw_shader/default"), false);
+                           ini.sync();
+                       }
+                       Render();
+                   });
                });
         Number(QStringLiteral("Field of View"), QStringLiteral("game_camera_fov"), 65, 45, 70, .5);
         Number(QStringLiteral("Cutscene Field of View"), QStringLiteral("cutscene_camera_fov"), 49,
