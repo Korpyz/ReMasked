@@ -1,6 +1,6 @@
 # Dedicated developer presentation slice; never enabled in the unmodified baseline.
 if (MSVC)
-    add_compile_options(/WX- /W0)
+    add_compile_options(/WX- /wd4189 /wd4244 /wd4267 /wd4388 /wd4389 /wd4456 /wd4457 /wd4459 /wd4505 /wd5038 /wd5233 /wd5245)
 endif()
 set(MM3D_IMGUI_DIR "${PROJECT_SOURCE_DIR}/externals/mm3d-imgui")
 add_library(mm3d_imgui STATIC
