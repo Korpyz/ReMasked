@@ -2,6 +2,7 @@
 #include "mm3d/widescreen.h"
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/simple_cheats.h"
+#include "mm3d/high_refresh.h"
 #endif
 // Copyright 2019-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
@@ -1054,6 +1055,12 @@ jstring Java_org_citra_citra_1emu_NativeLibrary_getRecommendedExtension(
     }
 
     return env->NewStringUTF(j_should_compress ? compressed_ext.c_str() : uncompressed_ext.c_str());
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_requestHighRefresh(JNIEnv*, jclass, jboolean enabled) {
+#ifdef ENABLE_MM3D_PRESENTATION
+    MM3D::RequestHighRefresh(enabled == JNI_TRUE);
+#endif
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_setDekuiEuropeanPreview(JNIEnv*, jclass,

@@ -1,3 +1,4 @@
+#import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 #import <GameController/GameController.h>
@@ -152,12 +153,19 @@ static void LoadGamePreferences() {
     gyroSensitivity = std::clamp(Preference("GyroSensitivity", 100), 25, 400) / 100.f;
 }
 
+static bool VerifiedTimingPatch(NSData* bytes) {
+    if (bytes.length != 2474) return false;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
+    const unsigned char expected[] = {
+        0x22,0x9f,0xca,0xd9,0x40,0xed,0x1a,0xcd,0x8b,0x19,0xd0,0x8d,0x80,0x3d,0xed,0xda,
+        0x71,0xff,0x94,0x6b,0xc0,0x62,0xf0,0x88,0xc1,0x4c,0xef,0x96,0x1c,0xa2,0xa2,0xa0};
+    return memcmp(digest, expected, sizeof(expected)) == 0;
+}
+
 constexpr int MaxInternalResolutionScale = 6;
 constexpr int DefaultResolutionPreference = TARGET_OS_TV ? 2 : 0;
 #if TARGET_OS_TV
-constexpr int TVDisplay60FPS = 0;
-constexpr int TVDisplay30FPS = 1;
-constexpr int DefaultTVDisplayRate = TVDisplay30FPS;
 
 static NSURL* TVTestContent() {
     return [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"LocalTestContent" isDirectory:YES];
@@ -1664,6 +1672,30 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     }
 #endif
 #endif
+    unsetenv("REMASKED_NATIVE_60_PATCH");
+    if (!EuropeanPreview && Preference("Native60FPS", 0)) {
+        NSURL* caches = [NSFileManager.defaultManager URLForDirectory:NSCachesDirectory
+            inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
+        NSURL* patch = [caches URLByAppendingPathComponent:@"rf-60.ips"];
+        if (!VerifiedTimingPatch([NSData dataWithContentsOfURL:patch])) {
+            self.status.text = @"Downloading the 60 FPS timing patch…";
+            self.importingROM = YES;
+            NSURL* url = [NSURL URLWithString:@"https://raw.githubusercontent.com/rfandango/azahar-rf/"
+                @"9fa3232b1418edb486df56f03bafdebbffccad81/src/android/app/src/main/assets/"
+                @"bundled_mods/0004000000125500/fps60/code_pr.ips"];
+            [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                const BOOL ok = !error && [(NSHTTPURLResponse*)response statusCode] == 200 &&
+                    VerifiedTimingPatch(data) && [data writeToURL:patch atomically:YES];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.importingROM = NO;
+                    if (ok) [self startGame];
+                    else self.status.text = @"Could not download and verify the 60 FPS patch. Retry or select 30 FPS in Graphics.";
+                });
+            }] resume];
+            return;
+        }
+        setenv("REMASKED_NATIVE_60_PATCH", patch.fileSystemRepresentation, 1);
+    }
     RefreshInstalledHudButtons(self.root,
         [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"EuropeanSetup"]);
     coreMessage.clear();
@@ -1733,7 +1765,7 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     [self showTouch];
     self.screen.preferredFramesPerSecond = info.timing.fps > 0 ? std::clamp((int)lround(info.timing.fps),30,60) : 60;
 #if TARGET_OS_TV
-    self.thirtyFPS = Preference("DisplayFrameRate", DefaultTVDisplayRate) == TVDisplay30FPS;
+    self.thirtyFPS = EuropeanPreview || !Preference("Native60FPS", 0);
     self.controllerUserInteractionEnabled = gameplayController() == nil;
 #endif
     self.screen.paused = NO;
@@ -1930,6 +1962,10 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     controlsTab.Rows.push_back(PreferenceRow("MovementStickDeadZone", "Movement stick dead zone", 0, 0, 50, settingsChanged, percent));
     controlsTab.Rows.push_back(PreferenceRow("CameraStickDeadZone", "Camera stick dead zone", 0, 0, 50, settingsChanged, percent));
     controlsTab.Rows.push_back(PreferenceRow("TriggerDeadZone", "Trigger dead zone", 0, 0, 50, settingsChanged, percent));
+#if TARGET_OS_TV
+    const auto motionStart = controlsTab.Rows.size();
+    controlsTab.Rows.push_back(heading("Controller gyro"));
+#endif
     auto gyro = PreferenceRow("GyroSensitivity", "Gyro sensitivity", 100, 25, 400, settingsChanged, percent);
     gyro.Step = 5;
     controlsTab.Rows.push_back(std::move(gyro));
@@ -1968,6 +2004,9 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 #endif
     controlsTab.Rows.push_back(PreferenceToggle("InvertMotionX", "Invert aim X", false, settingsChanged));
     controlsTab.Rows.push_back(PreferenceToggle("InvertMotionY", "Invert aim Y", false, settingsChanged));
+#if TARGET_OS_TV
+    std::rotate(controlsTab.Rows.begin(), controlsTab.Rows.begin() + motionStart, controlsTab.Rows.end());
+#endif
 #if !TARGET_OS_TV
     touchTab.Rows.push_back(heading("Touch controls"));
     touchTab.Rows.push_back(PreferenceToggle("TouchVisible", "Show touch controls", true, settingsChanged));
@@ -2017,16 +2056,15 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 
 #endif
     graphicsTab.Rows.push_back(heading("Display"));
-#if TARGET_OS_TV
-    auto frameRate = PreferenceRow("DisplayFrameRate", "Display frame rate", DefaultTVDisplayRate,
-                                   TVDisplay60FPS, TVDisplay30FPS, [self] {
-        self.thirtyFPS = Preference("DisplayFrameRate", DefaultTVDisplayRate) == TVDisplay30FPS;
-    });
+    auto frameRate = PreferenceRow("Native60FPS", "Game frame rate", 0, 0, 1);
     frameRate.Kind = Menu::RowKind::Choice;
-    frameRate.Choices = {"60 FPS", "30 FPS"};
-    frameRate.Help = "30 FPS presents every other frame. Game speed and audio timing stay the same.";
+    frameRate.Choices = {"30 FPS (original)", "60 FPS"};
+    frameRate.Available = [stopped] { return !EuropeanPreview && stopped(); };
+    frameRate.UnavailableReason = EuropeanPreview ? "60 FPS requires USA Rev 1." :
+        "Return to the launcher to change game frame rate.";
+    frameRate.Read = [] { return EuropeanPreview ? 0 : Preference("Native60FPS", 0); };
+    frameRate.Help = "60 FPS uses a game timing patch. The first launch downloads it.";
     graphicsTab.Rows.push_back(std::move(frameRate));
-#endif
     auto picture = PreferenceRow("PictureAspect", "Aspect ratio", DefaultPictureAspect, 0, 3, [self] {
         [self.view setNeedsLayout];
         [self.view layoutIfNeeded];

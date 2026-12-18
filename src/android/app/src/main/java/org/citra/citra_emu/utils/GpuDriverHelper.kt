@@ -55,6 +55,13 @@ object GpuDriverHelper {
             throw RuntimeException(e)
         }
 
+        val active = File(requireNotNull(driverInstallationPath))
+        val previous = File(active.parentFile, "gpu_driver.previous")
+        if (previous.exists()) {
+            if (active.exists()) previous.deleteRecursively()
+            else check(previous.renameTo(active)) { "Could not restore the Vulkan driver." }
+        }
+
         // Initialize directories.
         initializeDirectories()
 
@@ -85,6 +92,31 @@ object GpuDriverHelper {
         // TODO: Get system driver information
         drivers.add(0, Pair(Uri.EMPTY, GpuDriverMetadata()))
         return drivers
+    }
+
+    /** Prepare and validate a complete driver before replacing the current installation. */
+    fun activatePackage(uri: Uri) {
+        val active = File(requireNotNull(driverInstallationPath))
+        val parent = requireNotNull(active.parentFile)
+        val staged = java.nio.file.Files.createTempDirectory(parent.toPath(), "driver-import-").toFile()
+        val previous = File(parent, "gpu_driver.previous")
+        try {
+            FileUtil.unzipToInternalStorage(BufferedInputStream(uri.inputStream()), staged)
+            val metadata = GpuDriverMetadata(File(staged, META_JSON_FILENAME))
+            val name = metadata.libraryName.orEmpty()
+            require(!metadata.name.isNullOrBlank() && name.matches(Regex("[A-Za-z0-9_.+-]+\\.so")) &&
+                File(staged, name).isFile) { "Choose a driver ZIP with meta.json and its Vulkan library." }
+            require(metadata.minApi <= Build.VERSION.SDK_INT) { "This driver requires a newer Android version." }
+            check(!previous.exists() && active.renameTo(previous)) { "Could not switch Vulkan drivers." }
+            if (!staged.renameTo(active)) {
+                previous.renameTo(active)
+                throw IOException("Could not install the selected driver.")
+            }
+            previous.deleteRecursively()
+            initializeDriverParameters()
+        } finally {
+            staged.deleteRecursively()
+        }
     }
 
     fun installDefaultDriver() {

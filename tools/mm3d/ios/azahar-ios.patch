@@ -598,6 +598,11 @@
          u16 slot = 0;
          // Resolve PC-source reads (fold to constants or PcSetup prefix),
          // matching DecodeBlockInto. Step() always decodes ARM, so pc+8.
+@@ -1007,3 +1013,4 @@
+ void ARM_FastInterp::ClearInstructionCache() {
++    remasked_startup_->ResetGlare();
+     cache_.Clear();
+ }
 --- a/src/core/arm/fastinterp/fastinterp.h
 +++ b/src/core/arm/fastinterp/fastinterp.h
 @@ -22,6 +22,8 @@
@@ -1191,7 +1196,7 @@
 +}
 --- /dev/null
 +++ b/src/core/arm/fastinterp/pause_arrow_hints.h
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,107 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "mm3d/items_map_prompt.h"
@@ -1200,6 +1205,7 @@
 +namespace MM3D::PauseArrowHints {
 +using namespace ItemsMapPrompt;
 +template<class M> bool NotebookHintAvailable(M& m,U32 mapOwner) {
++    if (!Pointer(mapOwner,0x794)) return false;
 +    const auto notebook=m.Read(0x656b08),collect=m.Read(0x7751d8+0x1f8);
 +    return PauseNavigation::enabled.load() && notebook && collect &&
 +        Pointer(*notebook,0x7b0) && m.Read(*notebook)==IOSMenuPageSwitch::NotebookVtable &&
@@ -1263,7 +1269,8 @@
 +        // Region6 (the early-game no-map view) skips UpWorldMapHud entirely,
 +        // but still submits owner+20 SubMenuTitle in pass2. Attach there only
 +        // in that state so navigation survives without duplicating the prompt.
-+        const bool active=(!notebook||NotebookHintAvailable(m,map.owner))&&enabled&&map.valid&&mode&&map.pass==(*mode?3u:2u)&&
++        const bool active=enabled&&map.valid&&mode&&map.pass==(*mode?3u:2u)&&
++            (!notebook||NotebookHintAvailable(m,map.owner))&&
 +            m.Read(map.controller+8)==map.owner&&
 +            (*mode?(layout==map.panel&&std::find(map.routed.begin(),map.routed.end(),layout)!=map.routed.end()):
 +                   no_world_map?(m.Read(map.owner+0x20)==layout&&LayoutNamed(m,layout,"SubMenuTitle")):
@@ -2530,7 +2537,7 @@
 +} // namespace Core::FastInterp
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_startup.h
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,552 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +
@@ -2543,6 +2550,7 @@
 +#include "core/hle/kernel/process.h"
 +#include "core/memory.h"
 +#include "mm3d/file_select_prompt.h"
++#include "mm3d/glare_depth_tiles.h"
 +#include "mm3d/player_hud.h"
 +#include "mm3d/rom_region.h"
 +#include "mm3d/tatl_reminders.h"
@@ -2609,8 +2617,13 @@
 +        MM3D::SongList::Apply(song_options);
 +    }
 +
++    void ResetGlare() { glare_tiles = {}; }
++
 +    u32 Rewrite(u32 pc, u32 word) {
 +        using namespace MM3D;
++        if (pc == GlarePC && word == GlareWord && MatchesTitle() &&
++            guest.Read(0x183e9c) == 0xe3d004ff && guest.Read(0x183edc) == 0xdaffffbb &&
++            guest.Read(0x183f04) == 0xe5810000) return 0xef000000 | GlareSVC;
 +        if (pc == ShortcutPC && word == ShortcutWord) {
 +            return MatchesTitle() && ShortcutCodeMatches() ? 0xef000000 | ShortcutSVC : word;
 +        }
@@ -2681,6 +2694,18 @@
 +        const auto original = guest.Read(pc);
 +        if (!original || *original == (0xef000000 | svc)) return false;
 +        const u32 hook = 0xef000000 | svc;
++        if (svc == GlareSVC && pc == GlarePC && *original == GlareWord && MatchesTitle()) {
++            const u32 addr = regs[2] + (regs[0] << 2);
++            if (addr < Memory::VRAM_VADDR || addr >= Memory::VRAM_VADDR_END || (addr & 3)) {
++                regs[0] = guest.memory.Read32(addr);
++            } else {
++                regs[0] = glare_tiles.Read(addr, system.CoreTiming().GetGlobalTimeUs().count(),
++                    [&](u32 base, auto& bytes) {
++                        guest.memory.ReadBlock(base, bytes.data(), bytes.size());
++                    });
++            }
++            return true;
++        }
 +        if (AzaharGameplay::Handles(svc) && MatchesTitle())
 +            return gameplay.Run(guest, state, pc, *original, svc, next_pc);
 +        // These hot hooks already passed full code validation during decode.
@@ -3002,6 +3027,8 @@
 +    }
 +
 +private:
++    MM3D::GlareDepthTiles glare_tiles;
++    static constexpr u32 GlarePC = 0x183e98, GlareWord = 0xe7920100, GlareSVC = 0xfffffe;
 +    static constexpr u32 ShortcutPC = 0x7d0684, ShortcutWord = 0xe5942034, ShortcutSVC = 0xffffc3;
 +    static_assert(ShortcutSVC > MM3D::InventoryNavigation::FirstSVC + 2);
 +    static constexpr u32 ItemShoulderPC = 0x7cfbc4, ItemShoulderWord = 0xe3130901;
@@ -3424,3 +3451,88 @@
      std::string& user_path = g_paths[UserPath::UserDir];
  
      if (!path.empty() && CreateFullPath(path)) {
+--- a/src/core/loader/ncch.cpp
++++ b/src/core/loader/ncch.cpp
+@@ -31,4 +31,18 @@
+ #include "core/system_titles.h"
+ #include "network/network.h"
++#include <cstdlib>
++#include <cryptopp/sha.h>
++#include <fmt/ranges.h>
++#include "core/file_sys/patch.h"
++#include "video_core/gpu.h"
++
++namespace MM3D {
++static std::string Digest(const u8* bytes, std::size_t size) {
++    std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest;
++    CryptoPP::SHA256().CalculateDigest(digest.data(), bytes, size);
++    return fmt::format("{:02x}", fmt::join(digest, ""));
++}
++} // namespace MM3D
++
+ 
+ namespace Loader {
+@@ -171,4 +185,33 @@
+             return patch_result;
+ 
++        if (program_id == 0x0004000000125500ULL && std::getenv("REMASKED_NATIVE_60_PATCH")) {
++            // Validate the resulting executable after the normal Restoration BPS has run.
++            // Other mods, even those using the same title ID, can move the hook sites.
++            const auto& header = overlay_ncch->exheader_header;
++            if (MM3D::Digest(reinterpret_cast<const u8*>(&header), sizeof(header)) !=
++                    "8ec1b20a0704b623e457edea53eaf483ab151915704e84c45ea142908d005fab" ||
++                MM3D::Digest(code.data(), code.size()) !=
++                    "dbb46a8b175b1e4df7e103cbaf188995567049c6bea8fce668b2e330eb872ef9") {
++                LOG_ERROR(Loader, "60 FPS requires the ReMasked USA Rev 1 Restoration executable");
++                return ResultStatus::ErrorPatches;
++            }
++            FileUtil::IOFile file(std::getenv("REMASKED_NATIVE_60_PATCH"), "rb");
++            std::vector<u8> ips(2474);
++            if (!file || file.GetSize() != ips.size() ||
++                file.ReadBytes(ips.data(), ips.size()) != ips.size() ||
++                MM3D::Digest(ips.data(), ips.size()) !=
++                    "229fcad940ed1acd8b19d08d803dedda71ff946bc062f088c14cef961ca2a2a0") {
++                LOG_ERROR(Loader, "60 FPS timing patch is missing or invalid");
++                return ResultStatus::ErrorPatches;
++            }
++            // RF's PR variant stores its routines above the original mapped data.
++            constexpr u32 required_bss_pages = (0x26449C + 0xFFF) & ~0xFFF;
++            auto& data = codeset->DataSegment();
++            data.size += required_bss_pages - bss_page_size;
++            code.resize(static_cast<std::size_t>(data.offset) + data.size, 0);
++            if (FileSys::Patch::ApplyIpsPatch(ips, code) != ResultStatus::Success)
++                return ResultStatus::ErrorPatches;
++            LOG_INFO(Loader, "Applied ReMasked USA Rev 1 RF timing patch at standard VBlank");
++        }
+         codeset->entrypoint = codeset->CodeSegment().addr;
+         codeset->memory = std::move(code);
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -2,4 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ 
+ #include "common/archives.h"
+@@ -344,4 +348,18 @@
+         MicroProfileFlip();
+         impl->system.perf_stats->EndGameFrame();
++        static const bool trace_game_frames = std::getenv("REMASKED_CONTROLLER_TIMING") != nullptr;
++        if (trace_game_frames) {
++            using Clock = std::chrono::steady_clock;
++            static auto started = Clock::now();
++            static unsigned swaps = 0;
++            ++swaps;
++            const auto now = Clock::now();
++            const double elapsed = std::chrono::duration<double>(now - started).count();
++            if (elapsed >= 1.0) {
++                std::fprintf(stderr, "REMASKED_GAME_FRAME_RATE topSwapsHz=%.1f\n", swaps / elapsed);
++                started = now;
++                swaps = 0;
++            }
++        }
+         right_eye_disabler->ReportEndFrame();
+     }
