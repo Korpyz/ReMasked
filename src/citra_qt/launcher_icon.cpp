@@ -15,6 +15,7 @@
 #ifdef Q_OS_WIN
 #include <memory>
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <initguid.h>
@@ -41,14 +42,14 @@ bool SaveIco(const QString& resource, const QString& destination) {
     QDataStream stream(&encoded, QIODevice::WriteOnly);
     stream.setByteOrder(QDataStream::LittleEndian);
     stream << quint16(0) << quint16(1) << quint16(sizes.size());
-    quint32 offset = 6 + 16 * sizes.size();
+    quint32 offset = static_cast<quint32>(6 + 16 * sizes.size());
     for (size_t i = 0; i < sizes.size(); ++i) {
         stream << quint8(sizes[i] % 256) << quint8(sizes[i] % 256) << quint8(0) << quint8(0)
                << quint16(1) << quint16(32) << quint32(images[i].size()) << offset;
-        offset += images[i].size();
+        offset += static_cast<quint32>(images[i].size());
     }
     for (const auto& image : images)
-        stream.writeRawData(image.constData(), image.size());
+        stream.writeRawData(image.constData(), static_cast<int>(image.size()));
     QFile existing(destination);
     if (existing.open(QIODevice::ReadOnly) && existing.readAll() == encoded)
         return true;
@@ -216,10 +217,10 @@ void ApplyWindows(const QString& icon_path) {
             // rebuilding its cached application button. The context cancels this
             // callback automatically if the window closes in the meantime.
             QTimer::singleShot(100, widget, [widget] {
-                const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                if (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
+                const auto com_init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if (SUCCEEDED(com_init) || com_init == RPC_E_CHANGED_MODE)
                     RefreshTaskbar(widget);
-                if (SUCCEEDED(initialized))
+                if (SUCCEEDED(com_init))
                     CoUninitialize();
             });
         }
