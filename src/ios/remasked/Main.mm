@@ -1315,6 +1315,7 @@ static constexpr std::array<const char*, 13> TouchControlNames{
             [audioEngine stop];
             audioPlayer = nil;
             audioEngine = nil;
+            video.waitIdle();
             retro_unload_game();
             retro_deinit();
             video.stop();
@@ -2539,7 +2540,8 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     double videoMs = 0;
     const auto presentFrame = [&] {
         const double started = CACurrentMediaTime();
-        if (video.present(view, airPlayScreen, airPlayDual, capture ? &presentTiming : nullptr))
+        if (video.present(view, airPlayScreen, airPlayDual, capture ? &presentTiming : nullptr,
+                          presentPreviousFrame))
             [self updateTouchPicture];
         videoMs = (CACurrentMediaTime()-started)*1000;
     };

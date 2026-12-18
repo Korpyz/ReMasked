@@ -1,3 +1,5 @@
+diff --git a/src/video_core/custom_textures/custom_tex_manager.cpp b/src/video_core/custom_textures/custom_tex_manager.cpp
+index f33f0b9c..2c486b47 100644
 --- a/src/video_core/custom_textures/custom_tex_manager.cpp
 +++ b/src/video_core/custom_textures/custom_tex_manager.cpp
 @@ -4,6 +4,12 @@
@@ -13,7 +15,7 @@
  #include <json.hpp>
  #include "common/file_util.h"
  #include "mm3d/rom_region.h"
-@@ -28,7 +34,32 @@
+@@ -28,7 +34,32 @@ namespace {
  MICROPROFILE_DEFINE(CustomTexManager_TickFrame, "CustomTexManager", "TickFrame",
                      MP_RGB(54, 16, 32));
  
@@ -46,7 +48,7 @@
  
  std::string TextureLoadPath(u64 title_id) {
      if (title_id == 0x0004000000125500ULL) {
-@@ -69,19 +100,30 @@
+@@ -69,19 +100,30 @@ MapType MakeMapType(std::string_view ext) {
  
  CustomTexManager::CustomTexManager(Core::System& system_)
      : system{system_}, image_interface{*system.GetImageInterface()},
@@ -80,7 +82,7 @@
          }
          switch (it->material->state) {
          case DecodeState::Decoded:
-@@ -96,8 +138,83 @@
+@@ -96,8 +138,83 @@ void CustomTexManager::TickFrame() {
              break;
          }
      }
@@ -164,7 +166,7 @@
  void CustomTexManager::FindCustomTextures() {
      if (textures_loaded) {
          return;
-@@ -124,6 +241,15 @@
+@@ -124,6 +241,17 @@ void CustomTexManager::FindCustomTextures() {
          if (!ParseFilename(file, texture)) {
              continue;
          }
@@ -175,12 +177,14 @@
 +        texture->remasked_hud_atlas = texture->path.find("/CUSTOM_HUD/") != std::string::npos &&
 +            std::find(texture->hashes.begin(), texture->hashes.end(), 0x0d012e5ac6d2eb36ULL) !=
 +                texture->hashes.end();
-+        texture->limit_world_size = skip_mipmap && !texture->interface_texture;
++        texture->max_tv_dimension = texture->remasked_hud_atlas
++            ? 0U
++            : (skip_mipmap && !texture->interface_texture ? 2048U : 4096U);
 +#endif
          for (const u64 hash : texture->hashes) {
              auto& material = material_map[hash];
              if (!material) {
-@@ -220,6 +346,7 @@
+@@ -220,6 +348,7 @@ void CustomTexManager::PrepareDumping(u64 title_id) {
  
  void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
                                         const VideoCore::DiskResourceLoadCallback& callback) {
@@ -188,7 +192,7 @@
      u64 size_sum = 0;
      std::size_t preloaded = 0;
      const u64 sys_mem = Common::GetMemInfo().total_physical_memory;
-@@ -250,6 +377,7 @@
+@@ -250,6 +379,7 @@ void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
      });
      workers->WaitForRequests();
      async_custom_loading = false;
@@ -196,7 +200,7 @@
  }
  
  void CustomTexManager::DumpTexture(const SurfaceParams& params, u32 level, std::span<u8> data,
-@@ -311,6 +439,22 @@
+@@ -311,6 +441,22 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
  }
  
  bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
@@ -219,7 +223,7 @@
      if (!async_custom_loading) {
          material->LoadFromDisk(flip_png_files);
          return upload();
-@@ -319,6 +463,7 @@
+@@ -319,6 +465,7 @@ bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload
          material->state = DecodeState::Pending;
          workers->QueueWork([material, this] { material->LoadFromDisk(flip_png_files); });
      }
@@ -227,6 +231,8 @@
      async_uploads.push_back({
          .material = material,
          .func = std::move(upload),
+diff --git a/src/video_core/custom_textures/custom_tex_manager.h b/src/video_core/custom_textures/custom_tex_manager.h
+index fa945379..c688ddc0 100644
 --- a/src/video_core/custom_textures/custom_tex_manager.h
 +++ b/src/video_core/custom_textures/custom_tex_manager.h
 @@ -5,6 +5,11 @@
@@ -241,7 +247,7 @@
  #include <span>
  #include <unordered_map>
  #include <unordered_set>
-@@ -36,6 +41,9 @@
+@@ -36,6 +41,9 @@ public:
  
      /// Processes queued texture uploads
      void TickFrame();
@@ -251,7 +257,7 @@
  
      /// Searches the load directory assigned to program_id for any custom textures and loads them
      void FindCustomTextures();
-@@ -87,6 +95,16 @@
+@@ -87,6 +95,16 @@ private:
      std::unordered_map<std::string, std::vector<u64>> path_to_hash_map;
      std::vector<std::unique_ptr<CustomTexture>> custom_textures;
      std::list<AsyncUpload> async_uploads;
@@ -268,6 +274,8 @@
      std::unique_ptr<Common::ThreadWorker> workers;
      bool textures_loaded{false};
      bool async_custom_loading{true};
+diff --git a/src/video_core/custom_textures/material.cpp b/src/video_core/custom_textures/material.cpp
+index c32651fd..e3eb6cb9 100644
 --- a/src/video_core/custom_textures/material.cpp
 +++ b/src/video_core/custom_textures/material.cpp
 @@ -2,6 +2,7 @@
@@ -278,14 +286,13 @@
  #include "common/file_util.h"
  #include "common/logging/log.h"
  #include "common/texture.h"
-@@ -11,6 +12,36 @@
- namespace VideoCore {
+@@ -12,6 +13,36 @@ namespace VideoCore {
  
  namespace {
-+
+ 
 +#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
-+void LimitWorldTexture(std::vector<u8>& data, u32& width, u32& height) {
-+    while (width > 2048 || height > 2048) {
++void LimitTVTexture(std::vector<u8>& data, u32& width, u32& height, u32 max_dimension) {
++    while (width > max_dimension || height > max_dimension) {
 +        const u32 w = std::max(1U, (width + 1) / 2), h = std::max(1U, (height + 1) / 2);
 +        std::vector<u8> next(static_cast<size_t>(w) * h * 4);
 +        for (u32 y = 0; y < h; ++y) {
@@ -312,20 +319,21 @@
 +    }
 +}
 +#endif
- 
++
  CustomPixelFormat ToCustomPixelFormat(ddsktx_format format) {
      switch (format) {
-@@ -88,6 +119,9 @@
+     case DDSKTX_FORMAT_RGBA8:
+@@ -88,6 +119,9 @@ void CustomTexture::LoadPNG(std::span<const u8> input, bool flip_png) {
          Common::FlipRGBA8Texture(data, width, height);
      }
      format = CustomPixelFormat::RGBA8;
 +#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
-+    if (limit_world_size) LimitWorldTexture(data, width, height);
++    if (max_tv_dimension) LimitTVTexture(data, width, height, max_tv_dimension);
 +#endif
  }
  
  void CustomTexture::LoadDDS(std::span<const u8> input) {
-@@ -113,9 +147,23 @@
+@@ -113,9 +147,23 @@ void Material::LoadFromDisk(bool flip_png) noexcept {
          state = DecodeState::Failed;
          return;
      }
@@ -352,9 +360,11 @@
      for (const CustomTexture* texture : textures) {
          if (!texture) {
              continue;
+diff --git a/src/video_core/custom_textures/material.h b/src/video_core/custom_textures/material.h
+index d168627c..6573a976 100644
 --- a/src/video_core/custom_textures/material.h
 +++ b/src/video_core/custom_textures/material.h
-@@ -63,6 +63,12 @@
+@@ -63,6 +63,12 @@ public:
      CustomFileFormat file_format;
      std::vector<u8> data;
      MapType type;
@@ -362,12 +372,12 @@
 +    u64 last_use_frame = 0;
 +    bool interface_texture = false;
 +    bool remasked_hud_atlas = false;
-+    bool limit_world_size = false;
++    u32 max_tv_dimension = 0;
 +#endif
  };
  
  struct Material {
-@@ -73,6 +79,9 @@
+@@ -73,6 +79,9 @@ struct Material {
      CustomPixelFormat format;
      std::array<CustomTexture*, MAX_MAPS> textures;
      std::atomic<DecodeState> state{};
@@ -377,6 +387,8 @@
  
      void LoadFromDisk(bool flip_png) noexcept;
  
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 7313f0d4..0af01226 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
 @@ -3,6 +3,9 @@
@@ -389,7 +401,7 @@
  
  #include <type_traits>
  #include <boost/container/small_vector.hpp>
-@@ -104,6 +107,9 @@
+@@ -104,6 +107,9 @@ template <class T>
  void RasterizerCache<T>::TickFrame() {
      custom_tex_manager.TickFrame();
      RunGarbageCollector();
@@ -399,12 +411,12 @@
  
      const auto new_filter = Settings::values.texture_filter.GetValue();
      if (filter != new_filter) [[unlikely]] {
-@@ -129,7 +135,49 @@
+@@ -129,6 +135,48 @@ void RasterizerCache<T>::TickFrame() {
      }
  }
  
 +#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
- template <class T>
++template <class T>
 +void RasterizerCache<T>::TrimTVCustomSurfaces() {
 +    const auto budget = custom_tex_manager.TVBudget();
 +    const u64 limit = budget.resident_mib << 20;
@@ -445,11 +457,10 @@
 +}
 +#endif
 +
-+template <class T>
+ template <class T>
  void RasterizerCache<T>::RunGarbageCollector() {
      const u64 resource_free_tick = runtime.GetResourceFreeTick();
-     for (auto it = sentenced.begin(); it != sentenced.end();) {
-@@ -630,6 +678,10 @@
+@@ -630,6 +678,10 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
      }
  
      SurfaceId surface_id = GetSurface(params, ScaleMatch::Ignore, true, initial_flags);
@@ -460,7 +471,7 @@
      return surface_id ? surface_id : NULL_SURFACE_ID;
  }
  
-@@ -1231,6 +1283,9 @@
+@@ -1231,6 +1283,9 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
          // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
          Surface& custom_surface = slot_surfaces[surface_id];
          custom_surface.UploadCustom(material, level);
@@ -470,7 +481,7 @@
          if (custom_tex_manager.SkipMipmaps()) {
              runtime.GenerateMipmaps(custom_surface);
          }
-@@ -1381,6 +1436,9 @@
+@@ -1381,6 +1436,9 @@ void RasterizerCache<T>::ClearAll(bool flush) {
      cached_pages -= flush_interval;
      dirty_regions.clear();
      page_table.clear();
@@ -480,7 +491,7 @@
  }
  
  template <class T>
-@@ -1532,6 +1590,9 @@
+@@ -1532,6 +1590,9 @@ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
  
  template <class T>
  void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
@@ -490,9 +501,11 @@
      Surface& surface = slot_surfaces[surface_id];
      ASSERT_MSG(True(surface.flags & SurfaceFlagBits::Registered),
                 "Trying to unregister an already unregistered surface");
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 40b29f76..2097d78f 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
-@@ -221,6 +221,11 @@
+@@ -255,6 +255,11 @@ private:
      std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
      std::unordered_map<SamplerParams, SamplerId> samplers;
      std::list<std::pair<SurfaceId, u64>> sentenced;
@@ -504,3 +517,49 @@
      Common::SlotVector<Surface> slot_surfaces;
      Common::SlotVector<Sampler> slot_samplers;
      Common::SlotVector<Framebuffer> slot_framebuffers;
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 077541cd..17b784d6 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -672,6 +672,9 @@ void Instance::CreateAllocator() {
+     const VmaAllocatorCreateInfo allocator_info = {
+         .physicalDevice = physical_device,
+         .device = GetDevice(),
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++        .preferredLargeHeapBlockSize = 32ULL * 1024 * 1024,
++#endif
+         .pVulkanFunctions = &functions,
+         .instance = GetInstance(),
+         .vulkanApiVersion = TargetVulkanApiVersion,
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 5e2c8e25..94311eaf 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -36,7 +36,11 @@ using VideoCore::SurfaceType;
+ using namespace Common::Literals;
+ using namespace Pica::Shader::Generator;
+ 
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++constexpr u64 STREAM_BUFFER_SIZE = 32_MiB;
++#else
+ constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
++#endif
+ constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
+ constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index c23f70dc..75427571 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -163,7 +163,11 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32
+     };
+ }
+ 
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++constexpr u64 UPLOAD_BUFFER_SIZE = 128_MiB;
++#else
+ constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
++#endif
+ constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
+ 
+ } // Anonymous namespace

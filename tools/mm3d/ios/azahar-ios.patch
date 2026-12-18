@@ -1,6 +1,8 @@
+diff --git a/src/citra_libretro/CMakeLists.txt b/src/citra_libretro/CMakeLists.txt
+index e28f994..7b85991 100644
 --- a/src/citra_libretro/CMakeLists.txt
 +++ b/src/citra_libretro/CMakeLists.txt
-@@ -93,7 +93,7 @@
+@@ -93,7 +93,7 @@ endif()
  if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR
      CMAKE_SYSTEM_NAME STREQUAL "iOS" OR
      CMAKE_SYSTEM_NAME STREQUAL "tvOS")
@@ -9,6 +11,8 @@
  else()
    target_link_libraries(citra_libretro PRIVATE "-Wl,-Bsymbolic")
  endif()
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..f6d5442 100644
 --- a/src/citra_libretro/citra_libretro.cpp
 +++ b/src/citra_libretro/citra_libretro.cpp
 @@ -31,6 +31,16 @@
@@ -28,7 +32,7 @@
  #include "citra_libretro/input/input_factory.h"
  
  #include "common/arch.h"
-@@ -216,6 +226,9 @@
+@@ -216,6 +226,9 @@ static void UpdateSettings() {
   * libretro callback; Called every game tick.
   */
  void retro_run() {
@@ -38,25 +42,23 @@
      if (!emu_instance->game_loaded) {
          // Game failed to load (e.g. encrypted ROM, bad path).
          // Present an empty frame so RetroArch doesn't hang.
-@@ -223,6 +236,12 @@
-         LibRetro::UploadVideoFrame(nullptr, 0, 0, 0);
+@@ -224,6 +237,12 @@ void retro_run() {
          return;
      }
-+
+ 
 +    RemaskedPictureSettings picture;
 +    LibRetro::TryEnvironment(RemaskedGetPicture, &picture);
 +    RemaskedPictureAspect = std::clamp(picture.aspect, RemaskedNativeAspect, 3.f);
 +    RemaskedPictureLeftInset = std::clamp(picture.leftInset, 0.f, 100.f);
 +    RemaskedPictureRightInset = std::clamp(picture.rightInset, 0.f, 100.f);
- 
++
      // Check to see if we actually have any config updates to process.
      if (LibRetro::HasUpdatedConfig()) {
-@@ -268,6 +287,50 @@
-         emu_instance->emu_window->UpdateLayout();
- 
+         LibRetro::ParseCoreOptions();
+@@ -270,6 +289,50 @@ void retro_run() {
          screen_swap_button_state = screen_swap_btn;
-+    }
-+
+     }
+ 
 +    MM3D::TouchHud::State touch_hud{};
 +    if (!Settings::values.swap_screen.GetValue()) {
 +        LibRetro::TryEnvironment(RemaskedGetTouchHud, &touch_hud);
@@ -99,10 +101,12 @@
 +        MM3D::CameraDistance::multiplier = settings.cameraDistance;
 +        MM3D::AzaharGameplay::Apply(settings.gameplay);
 +        previous = settings;
-     }
- 
++    }
++
  #ifdef ENABLE_OPENGL
-@@ -643,6 +703,7 @@
+     if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
+         // We can't assume that the frontend has been nice and preserved all OpenGL settings. Reset.
+@@ -643,6 +706,7 @@ bool retro_load_game(const struct retro_game_info* info) {
  }
  
  void retro_unload_game() {
@@ -110,30 +114,311 @@
      LOG_DEBUG(Frontend, "Unloading game...");
      Core::System::GetInstance().Shutdown();
  }
+diff --git a/src/citra_libretro/environment.cpp b/src/citra_libretro/environment.cpp
+index 01ffecf..691a3c7 100644
 --- a/src/citra_libretro/environment.cpp
 +++ b/src/citra_libretro/environment.cpp
-@@ -30,6 +30,10 @@
- static retro_hw_get_current_framebuffer_t framebuffer_cb;
+@@ -31,6 +31,10 @@ static retro_hw_get_current_framebuffer_t framebuffer_cb;
  
  } // namespace
-+
+ 
 +bool TryEnvironment(unsigned command, void* data) {
 +    return environ_cb && environ_cb(command, data);
 +}
- 
++
  bool GetSoftwareFramebuffer(retro_framebuffer* fb, int width, int height) {
      fb->data = nullptr;
+     fb->width = width;
+diff --git a/src/citra_libretro/environment.h b/src/citra_libretro/environment.h
+index a6a29c4..66a2bb2 100644
 --- a/src/citra_libretro/environment.h
 +++ b/src/citra_libretro/environment.h
-@@ -13,6 +13,8 @@
- #include "libretro.h"
+@@ -14,6 +14,8 @@
  
  namespace LibRetro {
-+
-+bool TryEnvironment(unsigned command, void* data);
  
++bool TryEnvironment(unsigned command, void* data);
++
  /// May fetch a framebuffer that can be rendered into for software rendering
  /// @see RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER
+ /// @see retro_framebuffer
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index 53a556a..60bac68 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -25,3 +25,6 @@ _retro_unload_game
+ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
++_remasked_get_cheats
++_remasked_queue_cheat
++_remasked_set_continuous_cheat
+diff --git a/src/citra_libretro/libretro_vk.cpp b/src/citra_libretro/libretro_vk.cpp
+index 0a4c66e..8867279 100644
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -409,57 +409,12 @@ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+         return;
+     }
+ 
+-    // Destroy existing texture if dimensions changed
+-    if (output_image && (output_width != width || output_height != height)) {
+-        DestroyOutputTexture();
+-    }
+-
+-    // Skip if already created with correct dimensions
+-    if (output_image && output_width == width && output_height == height) {
+-        return;
+-    }
+-
+-    const vk::Device device = instance.GetDevice();
+     output_width = width;
+     output_height = height;
+ 
+-    // Create output image with LibRetro requirements
+-    const vk::ImageCreateInfo image_info = {
+-        .imageType = vk::ImageType::e2D,
+-        .format = output_format,
+-        .extent = {width, height, 1},
+-        .mipLevels = 1,
+-        .arrayLayers = 1,
+-        .samples = vk::SampleCountFlagBits::e1,
+-        .tiling = vk::ImageTiling::eOptimal,
+-        .usage = vk::ImageUsageFlagBits::eColorAttachment | // For rendering
+-                 vk::ImageUsageFlagBits::eTransferSrc |     // Required by LibRetro
+-                 vk::ImageUsageFlagBits::eSampled |         // Required by LibRetro
+-                 vk::ImageUsageFlagBits::eTransferDst,      // For clearing
+-        .sharingMode = vk::SharingMode::eExclusive,
+-        .initialLayout = vk::ImageLayout::eUndefined,
+-    };
+-
+-    // Create image with VMA - using budget-aware allocation like standalone version
+-    VmaAllocationCreateInfo alloc_info = {};
+-    alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+-    alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+-
+-    VkImage vk_image;
+-    const VkResult result = vmaCreateImage(instance.GetAllocator(),
+-                                           reinterpret_cast<const VkImageCreateInfo*>(&image_info),
+-                                           &alloc_info, &vk_image, &output_allocation, nullptr);
+-
+-    if (result != VK_SUCCESS) {
+-        LOG_CRITICAL(Render_Vulkan, "Failed to create output image: {}", static_cast<int>(result));
+-        throw std::runtime_error("Failed to create LibRetro output texture");
+-    }
+-
+-    output_image = vk::Image{vk_image};
+-
+-    // Create image view
++    // Template image view descriptor populated with each frame's own image on Present().
+     output_view_create_info = {
+-        .image = output_image,
++        .image = nullptr,
+         .viewType = vk::ImageViewType::e2D,
+         .format = output_format,
+         .components =
+@@ -478,30 +433,14 @@ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+                 .layerCount = 1,
+             },
+     };
+-    output_image_view = device.createImageView(output_view_create_info);
+ 
+-    LOG_DEBUG(Render_Vulkan, "Created LibRetro output texture: {}x{}", width, height);
++    LOG_DEBUG(Render_Vulkan, "Configured LibRetro output texture dimensions: {}x{}", width, height);
+ }
+ 
+ void PresentWindow::DestroyOutputTexture() {
+-    if (!output_image) {
+-        return;
+-    }
+-
+-    const vk::Device device = instance.GetDevice();
+-
+-    if (output_image_view) {
+-        device.destroyImageView(output_image_view);
+-        output_image_view = nullptr;
+-    }
+-
+-    if (output_allocation) {
+-        vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(output_image),
+-                        output_allocation);
+-        output_allocation = {};
+-    }
+-
+     output_image = nullptr;
++    output_image_view = nullptr;
++    output_allocation = {};
+     output_width = 0;
+     output_height = 0;
+ }
+@@ -568,28 +507,15 @@ void PresentWindow::CreateFrameResources() {
+     };
+     const std::vector command_buffers = device.allocateCommandBuffers(alloc_info);
+ 
+-    // Initialize frames
++    // Initialize frames — each frame owns its own Vulkan image so the frontend
++    // can present the previous slot while the core renders into the next slot.
+     for (u32 i = 0; i < frame_count; i++) {
+         Frame& frame = frame_pool[i];
+-        frame.width = output_width;
+-        frame.height = output_height;
+-        frame.image = output_image; // All frames use the same output texture
+-        frame.image_view = output_image_view;
+-        frame.allocation = {}; // VMA allocation handled separately
++        frame = {};
+         frame.cmdbuf = command_buffers[i];
+         frame.render_ready = device.createSemaphore({});
+         frame.present_done = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
+-
+-        // Create framebuffer for this frame
+-        const vk::FramebufferCreateInfo fb_info = {
+-            .renderPass = present_renderpass,
+-            .attachmentCount = 1,
+-            .pAttachments = &output_image_view,
+-            .width = output_width,
+-            .height = output_height,
+-            .layers = 1,
+-        };
+-        frame.framebuffer = device.createFramebuffer(fb_info);
++        RecreateFrame(&frame, output_width, output_height);
+     }
+ 
+     LOG_DEBUG(Render_Vulkan, "Created {} frame resources for LibRetro", frame_count);
+@@ -606,6 +532,13 @@ void PresentWindow::DestroyFrameResources() {
+         if (frame.framebuffer) {
+             device.destroyFramebuffer(frame.framebuffer);
+         }
++        if (frame.image_view) {
++            device.destroyImageView(frame.image_view);
++        }
++        if (frame.image && frame.allocation) {
++            vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(frame.image),
++                            frame.allocation);
++        }
+         if (frame.render_ready) {
+             device.destroySemaphore(frame.render_ready);
+         }
+@@ -660,28 +593,86 @@ Frame* PresentWindow::GetRenderFrame() {
+ }
+ 
+ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
+-    if (!frame) {
+-        LOG_ERROR(Render_Vulkan, "Invalid frame for recreation");
++    if (!frame || width == 0 || height == 0) {
++        LOG_ERROR(Render_Vulkan, "Invalid frame for recreation: {}x{}", width, height);
+         return;
+     }
+ 
+-    if (frame->width == width && frame->height == height) {
++    if (frame->image && frame->width == width && frame->height == height) {
+         return; // No change needed
+     }
+ 
+     LOG_DEBUG(Render_Vulkan, "Recreating LibRetro frame: {}x{} -> {}x{}", frame->width,
+               frame->height, width, height);
+ 
+-    // Wait for frame to be idle
+     const vk::Device device = instance.GetDevice();
+-    [[maybe_unused]] const vk::Result wait_result =
+-        device.waitForFences(frame->present_done, VK_TRUE, UINT64_MAX);
++    if (frame->present_done) {
++        [[maybe_unused]] const vk::Result wait_result =
++            device.waitForFences(frame->present_done, VK_TRUE, UINT64_MAX);
++    }
+ 
+-    // Recreate output texture with new dimensions
+-    CreateOutputTexture(width, height);
++    if (frame->framebuffer) {
++        device.destroyFramebuffer(frame->framebuffer);
++        frame->framebuffer = nullptr;
++    }
++    if (frame->image_view) {
++        device.destroyImageView(frame->image_view);
++        frame->image_view = nullptr;
++    }
++    if (frame->image && frame->allocation) {
++        vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(frame->image),
++                        frame->allocation);
++        frame->image = nullptr;
++        frame->allocation = {};
++    }
+ 
+-    // Recreate frame resources
+-    CreateFrameResources();
++    const vk::ImageCreateInfo image_info = {
++        .imageType = vk::ImageType::e2D,
++        .format = output_format,
++        .extent = {width, height, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = vk::SampleCountFlagBits::e1,
++        .tiling = vk::ImageTiling::eOptimal,
++        .usage = vk::ImageUsageFlagBits::eColorAttachment | // For rendering
++                 vk::ImageUsageFlagBits::eTransferSrc |     // Required by LibRetro
++                 vk::ImageUsageFlagBits::eSampled |         // Required by LibRetro
++                 vk::ImageUsageFlagBits::eTransferDst,      // For clearing
++        .sharingMode = vk::SharingMode::eExclusive,
++        .initialLayout = vk::ImageLayout::eUndefined,
++    };
++
++    VmaAllocationCreateInfo alloc_info = {};
++    alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
++    alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
++
++    VkImage vk_image{};
++    const VkResult result = vmaCreateImage(instance.GetAllocator(),
++                                           reinterpret_cast<const VkImageCreateInfo*>(&image_info),
++                                           &alloc_info, &vk_image, &frame->allocation, nullptr);
++    if (result != VK_SUCCESS) {
++        LOG_CRITICAL(Render_Vulkan, "Failed to create output image: {}", static_cast<int>(result));
++        throw std::runtime_error("Failed to create LibRetro output texture");
++    }
++
++    frame->image = vk::Image{vk_image};
++    vk::ImageViewCreateInfo view_info = output_view_create_info;
++    view_info.image = frame->image;
++    frame->image_view = device.createImageView(view_info);
++
++    const vk::FramebufferCreateInfo fb_info = {
++        .renderPass = present_renderpass,
++        .attachmentCount = 1,
++        .pAttachments = &frame->image_view,
++        .width = width,
++        .height = height,
++        .layers = 1,
++    };
++    frame->framebuffer = device.createFramebuffer(fb_info);
++    frame->width = width;
++    frame->height = height;
++    output_width = width;
++    output_height = height;
+ 
+     LOG_INFO(Render_Vulkan, "LibRetro frame recreated for {}x{}", width, height);
+ }
+@@ -697,12 +688,18 @@ void PresentWindow::Present(Frame* frame) {
+         return;
+     }
+ 
++    // Ensure the Vulkan worker thread has submitted this frame's DrawScreens command buffer
++    // to the graphics queue before the frontend enqueues its completion fence in set_image().
++    scheduler.WaitWorker();
++
++    vk::ImageViewCreateInfo view_info = output_view_create_info;
++    view_info.image = frame->image;
++
+     // CRITICAL: Use persistent struct to avoid stack lifetime issues!
+     // RetroArch may cache this pointer for frame duping during pause
+     persistent_libretro_image.image_view = static_cast<VkImageView>(frame->image_view);
+     persistent_libretro_image.image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-    persistent_libretro_image.create_info =
+-        static_cast<VkImageViewCreateInfo>(output_view_create_info);
++    persistent_libretro_image.create_info = static_cast<VkImageViewCreateInfo>(view_info);
+ 
+     vulkan_intf->set_image(vulkan_intf->handle, &persistent_libretro_image, 0, nullptr,
+                            instance.GetGraphicsQueueFamilyIndex());
+diff --git a/src/citra_libretro/remasked_settings_bridge.h b/src/citra_libretro/remasked_settings_bridge.h
+new file mode 100644
+index 0000000..6cf4081
 --- /dev/null
 +++ b/src/citra_libretro/remasked_settings_bridge.h
 @@ -0,0 +1,46 @@
@@ -183,6 +468,9 @@
 +    RemaskedGameplayOptions gameplay;
 +    friend bool operator==(const RemaskedGameSettings&, const RemaskedGameSettings&) = default;
 +};
+diff --git a/src/citra_libretro/remasked_touch_bridge.h b/src/citra_libretro/remasked_touch_bridge.h
+new file mode 100644
+index 0000000..9ed216c
 --- /dev/null
 +++ b/src/citra_libretro/remasked_touch_bridge.h
 @@ -0,0 +1,29 @@
@@ -215,6 +503,27 @@
 +inline std::atomic<float> RemaskedPictureAspect{RemaskedNativeAspect};
 +inline std::atomic<float> RemaskedPictureLeftInset{0.f};
 +inline std::atomic<float> RemaskedPictureRightInset{0.f};
+diff --git a/src/common/file_util.cpp b/src/common/file_util.cpp
+index 652631d..d17ad83 100644
+--- a/src/common/file_util.cpp
++++ b/src/common/file_util.cpp
+@@ -933,6 +933,13 @@ std::unordered_map<UserPath, std::string> g_default_paths;
+ } // namespace
+ 
+ void SetUserPath(const std::string& path) {
++#ifdef IOS
++    // A fresh game can use a different region directory in the same host process.
++    if (!path.empty() && g_paths.contains(UserPath::UserDir) &&
++        g_paths.at(UserPath::UserDir) != path) {
++        g_paths.clear();
++    }
++#endif
+     std::string& user_path = g_paths[UserPath::UserDir];
+ 
+     if (!path.empty() && CreateFullPath(path)) {
+diff --git a/src/core/arm/fastinterp/RemaskedPauseDraw.h b/src/core/arm/fastinterp/RemaskedPauseDraw.h
+new file mode 100644
+index 0000000..d7cc119
 --- /dev/null
 +++ b/src/core/arm/fastinterp/RemaskedPauseDraw.h
 @@ -0,0 +1,287 @@
@@ -505,6 +814,9 @@
 +};
 +
 +} // namespace Core::FastInterp
+diff --git a/src/core/arm/fastinterp/RemaskedPicture.h b/src/core/arm/fastinterp/RemaskedPicture.h
+new file mode 100644
+index 0000000..f92666f
 --- /dev/null
 +++ b/src/core/arm/fastinterp/RemaskedPicture.h
 @@ -0,0 +1,48 @@
@@ -556,6 +868,8 @@
 +    return RemaskedNativeAspect / aspect;
 +}
 +}
+diff --git a/src/core/arm/fastinterp/fastinterp.cpp b/src/core/arm/fastinterp/fastinterp.cpp
+index cd24691..87a8ce8 100644
 --- a/src/core/arm/fastinterp/fastinterp.cpp
 +++ b/src/core/arm/fastinterp/fastinterp.cpp
 @@ -10,6 +10,7 @@
@@ -566,7 +880,7 @@
  #include "core/core.h"
  #include "core/core_timing.h"
  #include "core/hle/kernel/svc.h"
-@@ -31,7 +32,8 @@
+@@ -31,7 +32,8 @@ static u8* empty_page_table[1 << (32 - FASTINTERP_PAGE_BITS)];
  ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
                                 std::shared_ptr<Core::Timing::Timer> timer)
      : ARM_Interface(id, timer), memory_(memory),
@@ -576,18 +890,18 @@
      LOG_INFO(Core_ARM11, "FastInterp ARM interpreter created for core {}", id);
      state_.regs.fill(0);
      state_.vfp_regs.fill(0);
-@@ -43,6 +45,10 @@
- }
+@@ -44,6 +46,10 @@ ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memor
  
  ARM_FastInterp::~ARM_FastInterp() = default;
-+
+ 
 +u32 ARM_FastInterp::ReadArmInstruction(u32 pc) {
 +    return remasked_startup_->Rewrite(pc, ReadMemory32(pc));
 +}
- 
++
  // Log each unique unhandled encoding once: a bad decode in a loop would
  // otherwise flood the log on every block entry.
-@@ -133,8 +139,8 @@
+ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
+@@ -133,8 +139,8 @@ void ARM_FastInterp::Step() {
          block = cache_.LookupOrAllocate(pc, was_hit);
          block->inst_count = 0;
  
@@ -598,23 +912,28 @@
          u16 slot = 0;
          // Resolve PC-source reads (fold to constants or PcSetup prefix),
          // matching DecodeBlockInto. Step() always decodes ARM, so pc+8.
-@@ -1007,3 +1013,4 @@
+@@ -1007,6 +1013,7 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
+ // ============================================================================
+ 
  void ARM_FastInterp::ClearInstructionCache() {
 +    remasked_startup_->ResetGlare();
      cache_.Clear();
  }
+ 
+diff --git a/src/core/arm/fastinterp/fastinterp.h b/src/core/arm/fastinterp/fastinterp.h
+index bb1d464..b43ad81 100644
 --- a/src/core/arm/fastinterp/fastinterp.h
 +++ b/src/core/arm/fastinterp/fastinterp.h
-@@ -22,6 +22,8 @@
- }
+@@ -23,6 +23,8 @@ class SVCContext;
  
  namespace Core::FastInterp {
-+
-+class RemaskedStartup;
  
++class RemaskedStartup;
++
  class ARM_FastInterp final : public ARM_Interface {
  public:
-@@ -103,6 +105,7 @@
+     ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
+@@ -103,6 +105,7 @@ private:
      /// Memory access helpers (decode-time; ExecuteBlock uses the MEM_* fast paths)
      u16 ReadMemory16(u32 addr);
      u32 ReadMemory32(u32 addr);
@@ -622,7 +941,7 @@
  
      /// Barrel shifter operations
      u32 ShiftImm(u32 value, ShiftType type, u8 amount, bool& carry_out);
-@@ -132,6 +135,7 @@
+@@ -132,6 +135,7 @@ private:
  
      // Reused across SVC calls: constructing one per call heap-allocates
      std::unique_ptr<Kernel::SVCContext> svc_context_;
@@ -630,9 +949,11 @@
  
      bool halted_{false};
  
+diff --git a/src/core/arm/fastinterp/fastinterp_decode.cpp b/src/core/arm/fastinterp/fastinterp_decode.cpp
+index 6804f00..6c1a0f5 100644
 --- a/src/core/arm/fastinterp/fastinterp_decode.cpp
 +++ b/src/core/arm/fastinterp/fastinterp_decode.cpp
-@@ -1180,7 +1180,7 @@
+@@ -1180,7 +1180,7 @@ bool ARM_FastInterp::TryFuseArm(DecodedInst& inst, u32 pc) {
              return false;
          }
          fusion_stats_.fusions_attempted++;
@@ -641,7 +962,7 @@
          if ((next_inst & 0x0F000000) != 0x0A000000) {
              return false;
          }
-@@ -1223,14 +1223,14 @@
+@@ -1223,14 +1223,14 @@ bool ARM_FastInterp::TryFuseArm(DecodedInst& inst, u32 pc) {
      // ADD Rd, Rn, #imm; CMP Rd, Rm; B<cond> - three-instruction iterator loop
      if (inst.opcode == Opcode::Add && inst.cond == 0xE && inst.rd != 15 && inst.dp.rm == 0xFF) {
          fusion_stats_.fusions_attempted++;
@@ -658,7 +979,7 @@
          if ((third_inst & 0x0F000000) != 0x0A000000) {
              return false;
          }
-@@ -1363,7 +1363,7 @@
+@@ -1363,7 +1363,7 @@ void ARM_FastInterp::DecodeBlockInto(BasicBlock* block, u32 pc) {
                  current_pc += 2;
              }
          } else {
@@ -667,9 +988,11 @@
              DecodeARM(arm_inst, current_pc, inst);
              if (!resolve_pc_sources(inst, current_pc + 8))
                  break; // no room for the PcSetup prefix: end block here
+diff --git a/src/core/arm/fastinterp/handlers/arm_misc.inc b/src/core/arm/fastinterp/handlers/arm_misc.inc
+index 0b2d082..3818acc 100644
 --- a/src/core/arm/fastinterp/handlers/arm_misc.inc
 +++ b/src/core/arm/fastinterp/handlers/arm_misc.inc
-@@ -18,6 +18,15 @@
+@@ -18,6 +18,15 @@ handle_Clz: {
  
  handle_Swi: {
      CHECK_COND();
@@ -685,6 +1008,9 @@
      // Software interrupt - dispatch to kernel SVC handler
      SET_PC(GET_PC() + inst->inst_size);
      SYNC_PC();
+diff --git a/src/core/arm/fastinterp/menu_page_switch.h b/src/core/arm/fastinterp/menu_page_switch.h
+new file mode 100644
+index 0000000..0a02021
 --- /dev/null
 +++ b/src/core/arm/fastinterp/menu_page_switch.h
 @@ -0,0 +1,275 @@
@@ -963,6 +1289,9 @@
 +    }
 +};
 +}
+diff --git a/src/core/arm/fastinterp/pause_arrow.h b/src/core/arm/fastinterp/pause_arrow.h
+new file mode 100644
+index 0000000..9b8401c
 --- /dev/null
 +++ b/src/core/arm/fastinterp/pause_arrow.h
 @@ -0,0 +1,228 @@
@@ -1194,6 +1523,9 @@
 +    template<class M> U32 End(M& m){return scratch.End(m);}
 +};
 +}
+diff --git a/src/core/arm/fastinterp/pause_arrow_hints.h b/src/core/arm/fastinterp/pause_arrow_hints.h
+new file mode 100644
+index 0000000..ba0a77e
 --- /dev/null
 +++ b/src/core/arm/fastinterp/pause_arrow_hints.h
 @@ -0,0 +1,107 @@
@@ -1304,6 +1636,9 @@
 +    }
 +};
 +}
+diff --git a/src/core/arm/fastinterp/pause_navigation.h b/src/core/arm/fastinterp/pause_navigation.h
+new file mode 100644
+index 0000000..20d0f94
 --- /dev/null
 +++ b/src/core/arm/fastinterp/pause_navigation.h
 @@ -0,0 +1,22 @@
@@ -1329,6 +1664,9 @@
 +    }
 +};
 +}
+diff --git a/src/core/arm/fastinterp/remasked_classic_save.h b/src/core/arm/fastinterp/remasked_classic_save.h
+new file mode 100644
+index 0000000..09c45f8
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_classic_save.h
 @@ -0,0 +1,151 @@
@@ -1483,6 +1821,9 @@
 +
 +inline Service Saves;
 +} // namespace MM3D::AzaharClassicSave
+diff --git a/src/core/arm/fastinterp/remasked_gameplay.h b/src/core/arm/fastinterp/remasked_gameplay.h
+new file mode 100644
+index 0000000..60e2725
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_gameplay.h
 @@ -0,0 +1,235 @@
@@ -1721,6 +2062,9 @@
 +    }
 +};
 +} // namespace MM3D::AzaharGameplay
+diff --git a/src/core/arm/fastinterp/remasked_hud_draw.h b/src/core/arm/fastinterp/remasked_hud_draw.h
+new file mode 100644
+index 0000000..2af503a
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_hud_draw.h
 @@ -0,0 +1,144 @@
@@ -1868,6 +2212,9 @@
 +    }
 +};
 +}
+diff --git a/src/core/arm/fastinterp/remasked_hud_presentation.h b/src/core/arm/fastinterp/remasked_hud_presentation.h
+new file mode 100644
+index 0000000..20dce36
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_hud_presentation.h
 @@ -0,0 +1,10 @@
@@ -1881,6 +2228,9 @@
 +    float x = 0, y = 0, diameter = 0, opacity = 0;
 +};
 +using RemaskedHudOutlines = std::array<RemaskedHudOutline, 6>; // A, B, X, Y, L, R
+diff --git a/src/core/arm/fastinterp/remasked_inventory_options.h b/src/core/arm/fastinterp/remasked_inventory_options.h
+new file mode 100644
+index 0000000..e8288d0
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_inventory_options.h
 @@ -0,0 +1,70 @@
@@ -1954,6 +2304,9 @@
 +    }
 +}
 +} // namespace MM3D::InventoryMenu
+diff --git a/src/core/arm/fastinterp/remasked_picture_draws.h b/src/core/arm/fastinterp/remasked_picture_draws.h
+new file mode 100644
+index 0000000..133641c
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_picture_draws.h
 @@ -0,0 +1,14 @@
@@ -1971,6 +2324,9 @@
 +    WidescreenProbe::Draw{0x9b343fea686d98e0ULL, 0xac22b79e29209c01ULL, 6, 480, 400, 0, 65654, 3840},
 +};
 +}
+diff --git a/src/core/arm/fastinterp/remasked_player_hud.h b/src/core/arm/fastinterp/remasked_player_hud.h
+new file mode 100644
+index 0000000..651ec07
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_player_hud.h
 @@ -0,0 +1,335 @@
@@ -2309,6 +2665,9 @@
 +    }
 +};
 +}
+diff --git a/src/core/arm/fastinterp/remasked_presentation_values.h b/src/core/arm/fastinterp/remasked_presentation_values.h
+new file mode 100644
+index 0000000..45b836d
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_presentation_values.h
 @@ -0,0 +1,223 @@
@@ -2535,9 +2894,12 @@
 +    return fallback;
 +}
 +} // namespace Core::FastInterp
+diff --git a/src/core/arm/fastinterp/remasked_startup.h b/src/core/arm/fastinterp/remasked_startup.h
+new file mode 100644
+index 0000000..3c6291c
 --- /dev/null
 +++ b/src/core/arm/fastinterp/remasked_startup.h
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,557 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +
@@ -2550,7 +2912,7 @@
 +#include "core/hle/kernel/process.h"
 +#include "core/memory.h"
 +#include "mm3d/file_select_prompt.h"
-+#include "mm3d/glare_depth_tiles.h"
++#include "mm3d/glare_depth.h"
 +#include "mm3d/player_hud.h"
 +#include "mm3d/rom_region.h"
 +#include "mm3d/tatl_reminders.h"
@@ -2617,7 +2979,7 @@
 +        MM3D::SongList::Apply(song_options);
 +    }
 +
-+    void ResetGlare() { glare_tiles = {}; }
++    void ResetGlare() { MM3D::GlareDepth::mailbox.Reset(); }
 +
 +    u32 Rewrite(u32 pc, u32 word) {
 +        using namespace MM3D;
@@ -2699,10 +3061,16 @@
 +            if (addr < Memory::VRAM_VADDR || addr >= Memory::VRAM_VADDR_END || (addr & 3)) {
 +                regs[0] = guest.memory.Read32(addr);
 +            } else {
-+                regs[0] = glare_tiles.Read(addr, system.CoreTiming().GetGlobalTimeUs().count(),
-+                    [&](u32 base, auto& bytes) {
-+                        guest.memory.ReadBlock(base, bytes.data(), bytes.size());
-+                    });
++                using namespace MM3D::GlareDepth;
++                const u32 physical = addr - Memory::VRAM_VADDR + Memory::VRAM_PADDR;
++                if (const auto value = mailbox.Read(physical)) {
++                    regs[0] = *value;
++                } else {
++                    // Never stall the GPU pipeline with a synchronous ReadBlock().
++                    // mailbox.Read() already queued this tile for async GPU download;
++                    // report occluded (depth 0) until the async sample lands.
++                    regs[0] = 0;
++                }
 +            }
 +            return true;
 +        }
@@ -3027,7 +3395,6 @@
 +    }
 +
 +private:
-+    MM3D::GlareDepthTiles glare_tiles;
 +    static constexpr u32 GlarePC = 0x183e98, GlareWord = 0xe7920100, GlareSVC = 0xfffffe;
 +    static constexpr u32 ShortcutPC = 0x7d0684, ShortcutWord = 0xe5942034, ShortcutSVC = 0xffffc3;
 +    static_assert(ShortcutSVC > MM3D::InventoryNavigation::FirstSVC + 2);
@@ -3090,242 +3457,8 @@
 +    RemaskedPauseDraw pause;
 +};
 +} // namespace Core::FastInterp
---- a/src/core/file_sys/savedata_archive.cpp
-+++ b/src/core/file_sys/savedata_archive.cpp
-@@ -8,6 +8,7 @@
- #include "core/file_sys/errors.h"
- #include "core/file_sys/path_parser.h"
- #include "core/file_sys/savedata_archive.h"
-+#include "core/arm/fastinterp/remasked_classic_save.h"
- 
- namespace FileSys {
- 
-@@ -84,7 +85,9 @@
-         break; // Expected 'success' case
-     }
- 
--    FileUtil::IOFile file(full_path, mode.write_flag ? "r+b" : "rb");
-+    const auto classic_path = MM3D::AzaharClassicSave::Saves.Open(full_path, mode.write_flag);
-+    if (!classic_path) return ResultUnsupportedOpenFlags;
-+    FileUtil::IOFile file(*classic_path, mode.write_flag ? "r+b" : "rb");
-     if (!file.IsOpen()) {
-         LOG_CRITICAL(Service_FS, "(unreachable) Unknown error opening {}", full_path);
-         return ResultFileNotFound;
-@@ -102,9 +105,14 @@
-         return ResultInvalidPath;
-     }
- 
--    const auto full_path = path_parser.BuildHostPath(mount_point);
--
--    switch (path_parser.GetHostStatus(mount_point)) {
-+    const auto target = MM3D::AzaharClassicSave::Saves.Open(path_parser.BuildHostPath(mount_point), true);
-+    if (!target) return ResultUnsupportedOpenFlags;
-+    const auto& full_path = *target;
-+
-+    const bool staged = full_path != path_parser.BuildHostPath(mount_point);
-+    const auto status = staged ? (FileUtil::Exists(full_path) ? PathParser::FileFound : PathParser::NotFound)
-+                               : path_parser.GetHostStatus(mount_point);
-+    switch (status) {
-     case PathParser::InvalidMountPoint:
-         LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
-         return ResultFileNotFound;
-@@ -147,7 +155,10 @@
-     const auto src_path_full = path_parser_src.BuildHostPath(mount_point);
-     const auto dest_path_full = path_parser_dest.BuildHostPath(mount_point);
- 
--    if (FileUtil::Rename(src_path_full, dest_path_full)) {
-+    const auto source = MM3D::AzaharClassicSave::Saves.Open(src_path_full, true);
-+    const auto target = MM3D::AzaharClassicSave::Saves.Open(dest_path_full, true);
-+    if (!source || !target) return ResultUnsupportedOpenFlags;
-+    if (FileUtil::Rename(*source, *target)) {
-         return ResultSuccess;
-     }
- 
-@@ -212,9 +223,14 @@
-         return ResultInvalidPath;
-     }
- 
--    const auto full_path = path_parser.BuildHostPath(mount_point);
--
--    switch (path_parser.GetHostStatus(mount_point)) {
-+    const auto target = MM3D::AzaharClassicSave::Saves.Open(path_parser.BuildHostPath(mount_point), true);
-+    if (!target) return ResultUnsupportedOpenFlags;
-+    const auto& full_path = *target;
-+
-+    const bool staged = full_path != path_parser.BuildHostPath(mount_point);
-+    const auto status = staged ? (FileUtil::Exists(full_path) ? PathParser::FileFound : PathParser::NotFound)
-+                               : path_parser.GetHostStatus(mount_point);
-+    switch (status) {
-     case PathParser::InvalidMountPoint:
-         LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
-         return ResultFileNotFound;
---- a/src/core/hle/service/hid/hid.cpp
-+++ b/src/core/hle/service/hid/hid.cpp
-@@ -24,6 +24,7 @@
- #include "core/hle/service/ir/ir_user.h"
- #include "core/hle/service/service.h"
- #include "core/movie.h"
-+#include "mm3d/ocarina_input.h"
- 
- SERVICE_CONSTRUCT_IMPL(Service::HID::Module)
- SERIALIZE_EXPORT_IMPL(Service::HID::Module)
-@@ -162,6 +163,9 @@
- 
-         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
- 
-+        u32 remasked_pad = state.hex;
-+        MM3D::OcarinaInput::Filter(remasked_pad);
-+        state.hex = remasked_pad;
-         mem->pad.current_state.hex = state.hex;
-         mem->pad.index = next_pad_index;
-         next_pad_index = (next_pad_index + 1) % mem->pad.entries.size();
-@@ -257,6 +261,9 @@
-         state.circle_left.Assign(direction.left);
-         state.circle_right.Assign(direction.right);
- 
-+        u32 remasked_pad = state.hex;
-+        MM3D::OcarinaInput::Filter(remasked_pad);
-+        state.hex = remasked_pad;
-         mem->pad.current_state.hex = state.hex;
-         mem->pad.index = next_pad_index;
-         next_pad_index = (next_pad_index + 1) % mem->pad.entries.size();
---- a/src/core/memory.cpp
-+++ b/src/core/memory.cpp
-@@ -583,7 +583,7 @@
-     }
- }
- 
--template <typename T>
-+template <typename T, bool ReportUnmapped>
- T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr vaddr) {
-     constexpr bool is_optional = is_optional_type<T>;
-     using ReadType = optional_inner_or_type<T>;
-@@ -623,7 +623,7 @@
-     switch (type) {
-     case PageType::Unmapped: {
- 
--        UnmappedAccess<ReadType>(vaddr, 0, true);
-+        if constexpr (ReportUnmapped) UnmappedAccess<ReadType>(vaddr, 0, true);
- 
-         if constexpr (is_optional) {
-             return std::nullopt;
-@@ -1079,6 +1079,10 @@
-     return Read<std::optional<u32_le>>(impl->current_page_table, addr);
- }
- 
-+std::optional<u32> MemorySystem::Probe32(VAddr addr) {
-+    return Read<std::optional<u32_le>, false>(impl->current_page_table, addr);
-+}
-+
- std::optional<u32> MemorySystem::Read32OrNullopt(const Kernel::Process& process, VAddr addr) {
-     return Read<std::optional<u32_le>>(process.vm_manager.page_table, addr);
- }
---- a/src/core/memory.h
-+++ b/src/core/memory.h
-@@ -399,6 +399,7 @@
-      * @returns the read 32-bit unsigned value or std::nullopt.
-      */
-     std::optional<u32> Read32OrNullopt(VAddr addr);
-+    std::optional<u32> Probe32(VAddr addr);
- 
-     /**
-      * Reads a 32-bit unsigned value from the process' address space
-@@ -709,7 +710,7 @@
-     template <typename T>
-     void UnmappedAccess(const VAddr vaddr, const T value, bool read);
- 
--    template <typename T>
-+    template <typename T, bool ReportUnmapped = true>
-     T Read(const std::shared_ptr<PageTable>& page_table, const VAddr vaddr);
- 
-     template <typename T>
---- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-+++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -8,9 +8,11 @@
- #include "common/math_util.h"
- #include "common/microprofile.h"
- #include "common/settings.h"
-+#include "core/arm/fastinterp/RemaskedPicture.h"
- #include "core/core.h"
- #include "core/loader/loader.h"
- #include "core/memory.h"
-+#include "video_core/custom_textures/material.h"
- #include "video_core/pica/pica_core.h"
- #include "video_core/renderer_vulkan/pica_to_vk.h"
- #include "video_core/renderer_vulkan/renderer_vulkan.h"
-@@ -602,6 +604,13 @@
-         fs_data_dirty = true;
-     }
- 
-+    const float picture_scale = using_color_fb && !shadow_rendering
-+        ? MM3D::AzaharPicture::ClipScale(regs, pica.vs_setup, write_depth_fb) : 1.f;
-+    if (vs_data.picture_scale != picture_scale) {
-+        vs_data.picture_scale = picture_scale;
-+        vs_data_dirty = true;
-+    }
-+
-     // Sync and bind the texture surfaces
-     SyncTextureUnits(framebuffer);
-     SyncUtilityTextures(framebuffer);
-@@ -721,7 +730,24 @@
- 
-         // Bind the texture provided by the rasterizer cache
-         Surface& surface = res_cache.GetTextureSurface(texture);
--        Sampler& sampler = res_cache.GetSampler(texture.config);
-+        auto sample_config = texture.config;
-+        if (surface.IsCustom() && surface.material &&
-+            (surface.material->hash == 0xa4890349af9fffb4ULL ||
-+             surface.material->hash == 0xe2cebcB19da2608fULL)) {
-+            // The ReMasked atlas has antialiased edges at its replacement
-+            // resolution. Do not point-sample those subpixels like the stock atlas.
-+            using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
-+            static bool reported_hud_sampling = false;
-+            if (!reported_hud_sampling) {
-+                LOG_WARNING(Render_Vulkan, "ReMasked HUD atlas: previous filters min={} mag={} lod={}-{}",
-+                            unsigned(sample_config.min_filter.Value()), unsigned(sample_config.mag_filter.Value()),
-+                            unsigned(sample_config.lod.min_level.Value()), unsigned(sample_config.lod.max_level.Value()));
-+                reported_hud_sampling = true;
-+            }
-+            sample_config.min_filter.Assign(Filter::Linear);
-+            sample_config.mag_filter.Assign(Filter::Linear);
-+        }
-+        Sampler& sampler = res_cache.GetSampler(sample_config);
-         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
-         const bool is_feedback_loop = color_view == surface.FramebufferView();
-         const vk::ImageView texture_view =
---- a/src/video_core/shader/generator/glsl_shader_gen.cpp
-+++ b/src/video_core/shader/generator/glsl_shader_gen.cpp
-@@ -35,6 +35,7 @@
- #endif
-     bool enable_clip1;
-     bool flip_viewport;
-+    float picture_scale;
-     vec4 clip_coef;
- )"
- #ifdef ENABLE_FREECAM
-@@ -72,10 +73,10 @@
- 
- #ifdef ENABLE_FREECAM
- constexpr std::string_view PositionOutput =
--    "    gl_Position = ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w));\n";
-+    "    gl_Position = ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y * picture_scale, -vtx_pos.z, vtx_pos.w));\n";
- #else
- constexpr std::string_view PositionOutput =
--    "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
-+    "    gl_Position = vec4(vtx_pos.x, vtx_pos.y * picture_scale, -vtx_pos.z, vtx_pos.w);\n";
- #endif
- 
- static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
---- a/src/video_core/shader/generator/shader_uniforms.h
-+++ b/src/video_core/shader/generator/shader_uniforms.h
-@@ -72,6 +72,7 @@
- struct VSUniformData {
-     u32 enable_clip1;
-     u32 flip_viewport;
-+    float picture_scale = 1.f;
-     alignas(16) Common::Vec4f clip_coef;
- #ifdef ENABLE_FREECAM
-     alignas(16) std::array<Common::Vec4f, 4> freecam_matrix{
+diff --git a/src/core/cheats/cheats.cpp b/src/core/cheats/cheats.cpp
+index 0c1d994..0d3cd99 100644
 --- a/src/core/cheats/cheats.cpp
 +++ b/src/core/cheats/cheats.cpp
 @@ -10,6 +10,10 @@
@@ -3339,7 +3472,7 @@
  
  namespace Cheats {
  
-@@ -27,6 +31,7 @@
+@@ -27,6 +31,7 @@ CheatEngine::~CheatEngine() {
  
  void CheatEngine::Connect(u32 process_id) {
      this->process_id = process_id;
@@ -3347,7 +3480,7 @@
      event = system.CoreTiming().RegisterEvent(
          "CheatCore::run_event",
          [this](u64 thread_id, s64 cycle_late) { RunCallback(thread_id, cycle_late); });
-@@ -104,6 +109,18 @@
+@@ -104,6 +109,18 @@ void CheatEngine::LoadCheatFile(u64 title_id) {
  }
  
  void CheatEngine::RunCallback([[maybe_unused]] std::uintptr_t user_data, s64 cycles_late) {
@@ -3366,7 +3499,7 @@
      {
          std::shared_lock lock{cheats_list_mutex};
          for (const auto& cheat : cheats_list) {
-@@ -116,3 +133,16 @@
+@@ -116,3 +133,16 @@ void CheatEngine::RunCallback([[maybe_unused]] std::uintptr_t user_data, s64 cyc
  }
  
  } // namespace Cheats
@@ -3383,15 +3516,8 @@
 +extern "C" bool remasked_set_continuous_cheat(int index, bool enabled) {
 +    return MM3D::SimpleCheats::SetContinuous(index, enabled);
 +}
---- a/src/citra_libretro/libretro.osx.def
-+++ b/src/citra_libretro/libretro.osx.def
-@@ -25,3 +25,6 @@
- _retro_get_region
- _retro_get_memory_data
- _retro_get_memory_size
-+_remasked_get_cheats
-+_remasked_queue_cheat
-+_remasked_set_continuous_cheat
+diff --git a/src/core/file_sys/ncch_container.cpp b/src/core/file_sys/ncch_container.cpp
+index bf4abb0..12c5e36 100644
 --- a/src/core/file_sys/ncch_container.cpp
 +++ b/src/core/file_sys/ncch_container.cpp
 @@ -20,6 +20,7 @@
@@ -3402,58 +3528,125 @@
  
  namespace FileSys {
  
-@@ -29,9 +30,9 @@
+@@ -29,9 +30,9 @@ static const int kBlockSize = 0x200; ///< Size of ExeFS blocks (in bytes)
  u64 GetModId(u64 program_id) {
      constexpr u64 UPDATE_MASK = 0x0000000e'00000000;
      if ((program_id & 0x000000ff'00000000) == UPDATE_MASK) { // Apply the mods to updates
 -        return program_id & ~UPDATE_MASK;
--    }
--    return program_id;
 +        program_id &= ~UPDATE_MASK;
-+    }
+     }
+-    return program_id;
 +    return MM3D::RomRegion::PresentationAssetTitle(program_id);
  }
  
  /**
---- a/src/video_core/custom_textures/custom_tex_manager.cpp
-+++ b/src/video_core/custom_textures/custom_tex_manager.cpp
-@@ -4,6 +4,7 @@
+diff --git a/src/core/file_sys/savedata_archive.cpp b/src/core/file_sys/savedata_archive.cpp
+index 26060ff..bb56f91 100644
+--- a/src/core/file_sys/savedata_archive.cpp
++++ b/src/core/file_sys/savedata_archive.cpp
+@@ -8,6 +8,7 @@
+ #include "core/file_sys/errors.h"
+ #include "core/file_sys/path_parser.h"
+ #include "core/file_sys/savedata_archive.h"
++#include "core/arm/fastinterp/remasked_classic_save.h"
  
- #include <json.hpp>
- #include "common/file_util.h"
-+#include "mm3d/rom_region.h"
- #include "common/literals.h"
- #include "common/memory_detect.h"
- #include "common/microprofile.h"
-@@ -93,7 +94,8 @@
-         CreateWorkers();
+ namespace FileSys {
+ 
+@@ -84,7 +85,9 @@ ResultVal<std::unique_ptr<FileBackend>> SaveDataArchive::OpenFile(const Path& pa
+         break; // Expected 'success' case
      }
  
--    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
-+    const u64 title_id = MM3D::RomRegion::PresentationAssetTitle(
-+        system.Kernel().GetCurrentProcess()->codeset->program_id);
-     const auto textures = GetTextures(title_id);
-     if (!ReadConfig(title_id)) {
-         use_new_hash = false;
---- a/src/common/file_util.cpp
-+++ b/src/common/file_util.cpp
-@@ -933,6 +933,13 @@
- } // namespace
+-    FileUtil::IOFile file(full_path, mode.write_flag ? "r+b" : "rb");
++    const auto classic_path = MM3D::AzaharClassicSave::Saves.Open(full_path, mode.write_flag);
++    if (!classic_path) return ResultUnsupportedOpenFlags;
++    FileUtil::IOFile file(*classic_path, mode.write_flag ? "r+b" : "rb");
+     if (!file.IsOpen()) {
+         LOG_CRITICAL(Service_FS, "(unreachable) Unknown error opening {}", full_path);
+         return ResultFileNotFound;
+@@ -102,9 +105,14 @@ Result SaveDataArchive::DeleteFile(const Path& path) const {
+         return ResultInvalidPath;
+     }
  
- void SetUserPath(const std::string& path) {
-+#ifdef IOS
-+    // A fresh game can use a different region directory in the same host process.
-+    if (!path.empty() && g_paths.contains(UserPath::UserDir) &&
-+        g_paths.at(UserPath::UserDir) != path) {
-+        g_paths.clear();
-+    }
-+#endif
-     std::string& user_path = g_paths[UserPath::UserDir];
+-    const auto full_path = path_parser.BuildHostPath(mount_point);
++    const auto target = MM3D::AzaharClassicSave::Saves.Open(path_parser.BuildHostPath(mount_point), true);
++    if (!target) return ResultUnsupportedOpenFlags;
++    const auto& full_path = *target;
  
-     if (!path.empty() && CreateFullPath(path)) {
+-    switch (path_parser.GetHostStatus(mount_point)) {
++    const bool staged = full_path != path_parser.BuildHostPath(mount_point);
++    const auto status = staged ? (FileUtil::Exists(full_path) ? PathParser::FileFound : PathParser::NotFound)
++                               : path_parser.GetHostStatus(mount_point);
++    switch (status) {
+     case PathParser::InvalidMountPoint:
+         LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+         return ResultFileNotFound;
+@@ -147,7 +155,10 @@ Result SaveDataArchive::RenameFile(const Path& src_path, const Path& dest_path)
+     const auto src_path_full = path_parser_src.BuildHostPath(mount_point);
+     const auto dest_path_full = path_parser_dest.BuildHostPath(mount_point);
+ 
+-    if (FileUtil::Rename(src_path_full, dest_path_full)) {
++    const auto source = MM3D::AzaharClassicSave::Saves.Open(src_path_full, true);
++    const auto target = MM3D::AzaharClassicSave::Saves.Open(dest_path_full, true);
++    if (!source || !target) return ResultUnsupportedOpenFlags;
++    if (FileUtil::Rename(*source, *target)) {
+         return ResultSuccess;
+     }
+ 
+@@ -212,9 +223,14 @@ Result SaveDataArchive::CreateFile(const FileSys::Path& path, u64 size, u32 attr
+         return ResultInvalidPath;
+     }
+ 
+-    const auto full_path = path_parser.BuildHostPath(mount_point);
++    const auto target = MM3D::AzaharClassicSave::Saves.Open(path_parser.BuildHostPath(mount_point), true);
++    if (!target) return ResultUnsupportedOpenFlags;
++    const auto& full_path = *target;
+ 
+-    switch (path_parser.GetHostStatus(mount_point)) {
++    const bool staged = full_path != path_parser.BuildHostPath(mount_point);
++    const auto status = staged ? (FileUtil::Exists(full_path) ? PathParser::FileFound : PathParser::NotFound)
++                               : path_parser.GetHostStatus(mount_point);
++    switch (status) {
+     case PathParser::InvalidMountPoint:
+         LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+         return ResultFileNotFound;
+diff --git a/src/core/hle/service/hid/hid.cpp b/src/core/hle/service/hid/hid.cpp
+index fbe58ae..e6ddf0b 100644
+--- a/src/core/hle/service/hid/hid.cpp
++++ b/src/core/hle/service/hid/hid.cpp
+@@ -24,6 +24,7 @@
+ #include "core/hle/service/ir/ir_user.h"
+ #include "core/hle/service/service.h"
+ #include "core/movie.h"
++#include "mm3d/ocarina_input.h"
+ 
+ SERVICE_CONSTRUCT_IMPL(Service::HID::Module)
+ SERIALIZE_EXPORT_IMPL(Service::HID::Module)
+@@ -162,6 +163,9 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
+ 
+         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
+ 
++        u32 remasked_pad = state.hex;
++        MM3D::OcarinaInput::Filter(remasked_pad);
++        state.hex = remasked_pad;
+         mem->pad.current_state.hex = state.hex;
+         mem->pad.index = next_pad_index;
+         next_pad_index = (next_pad_index + 1) % mem->pad.entries.size();
+@@ -257,6 +261,9 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
+         state.circle_left.Assign(direction.left);
+         state.circle_right.Assign(direction.right);
+ 
++        u32 remasked_pad = state.hex;
++        MM3D::OcarinaInput::Filter(remasked_pad);
++        state.hex = remasked_pad;
+         mem->pad.current_state.hex = state.hex;
+         mem->pad.index = next_pad_index;
+         next_pad_index = (next_pad_index + 1) % mem->pad.entries.size();
+diff --git a/src/core/loader/ncch.cpp b/src/core/loader/ncch.cpp
+index 80cde4b..ce3b1a3 100644
 --- a/src/core/loader/ncch.cpp
 +++ b/src/core/loader/ncch.cpp
-@@ -31,4 +31,18 @@
+@@ -30,6 +30,20 @@
+ #include "core/memory.h"
  #include "core/system_titles.h"
  #include "network/network.h"
 +#include <cstdlib>
@@ -3472,7 +3665,9 @@
 +
  
  namespace Loader {
-@@ -171,4 +185,33 @@
+ 
+@@ -170,6 +184,35 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
+         if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
              return patch_result;
  
 +        if (program_id == 0x0004000000125500ULL && std::getenv("REMASKED_NATIVE_60_PATCH")) {
@@ -3506,18 +3701,100 @@
 +        }
          codeset->entrypoint = codeset->CodeSegment().addr;
          codeset->memory = std::move(code);
+ 
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index c1dbbd0..adb35a6 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -583,7 +583,7 @@ void MemorySystem::UnmappedAccess(const VAddr vaddr, const T value, bool read) {
+     }
+ }
+ 
+-template <typename T>
++template <typename T, bool ReportUnmapped>
+ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr vaddr) {
+     constexpr bool is_optional = is_optional_type<T>;
+     using ReadType = optional_inner_or_type<T>;
+@@ -623,7 +623,7 @@ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr v
+     switch (type) {
+     case PageType::Unmapped: {
+ 
+-        UnmappedAccess<ReadType>(vaddr, 0, true);
++        if constexpr (ReportUnmapped) UnmappedAccess<ReadType>(vaddr, 0, true);
+ 
+         if constexpr (is_optional) {
+             return std::nullopt;
+@@ -1079,6 +1079,10 @@ std::optional<u32> MemorySystem::Read32OrNullopt(VAddr addr) {
+     return Read<std::optional<u32_le>>(impl->current_page_table, addr);
+ }
+ 
++std::optional<u32> MemorySystem::Probe32(VAddr addr) {
++    return Read<std::optional<u32_le>, false>(impl->current_page_table, addr);
++}
++
+ std::optional<u32> MemorySystem::Read32OrNullopt(const Kernel::Process& process, VAddr addr) {
+     return Read<std::optional<u32_le>>(process.vm_manager.page_table, addr);
+ }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index d490734..2111e38 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -399,6 +399,7 @@ public:
+      * @returns the read 32-bit unsigned value or std::nullopt.
+      */
+     std::optional<u32> Read32OrNullopt(VAddr addr);
++    std::optional<u32> Probe32(VAddr addr);
+ 
+     /**
+      * Reads a 32-bit unsigned value from the process' address space
+@@ -709,7 +710,7 @@ private:
+     template <typename T>
+     void UnmappedAccess(const VAddr vaddr, const T value, bool read);
+ 
+-    template <typename T>
++    template <typename T, bool ReportUnmapped = true>
+     T Read(const std::shared_ptr<PageTable>& page_table, const VAddr vaddr);
+ 
+     template <typename T>
+diff --git a/src/video_core/custom_textures/custom_tex_manager.cpp b/src/video_core/custom_textures/custom_tex_manager.cpp
+index f289430..cafceae 100644
+--- a/src/video_core/custom_textures/custom_tex_manager.cpp
++++ b/src/video_core/custom_textures/custom_tex_manager.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <json.hpp>
+ #include "common/file_util.h"
++#include "mm3d/rom_region.h"
+ #include "common/literals.h"
+ #include "common/memory_detect.h"
+ #include "common/microprofile.h"
+@@ -93,7 +94,8 @@ void CustomTexManager::FindCustomTextures() {
+         CreateWorkers();
+     }
+ 
+-    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
++    const u64 title_id = MM3D::RomRegion::PresentationAssetTitle(
++        system.Kernel().GetCurrentProcess()->codeset->program_id);
+     const auto textures = GetTextures(title_id);
+     if (!ReadConfig(title_id)) {
+         use_new_hash = false;
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index f415cec..38b973e 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -2,4 +2,8 @@
+@@ -2,6 +2,10 @@
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
-+
+ 
 +#include <chrono>
 +#include <cstdio>
 +#include <cstdlib>
- 
++
  #include "common/archives.h"
-@@ -344,4 +348,18 @@
+ #include "common/hacks/hack_manager.h"
+ #include "common/microprofile.h"
+@@ -343,6 +347,20 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
+     if (screen_id == 0) {
          MicroProfileFlip();
          impl->system.perf_stats->EndGameFrame();
 +        static const bool trace_game_frames = std::getenv("REMASKED_CONTROLLER_TIMING") != nullptr;
@@ -3536,3 +3813,415 @@
 +        }
          right_eye_disabler->ReportEndFrame();
      }
+ }
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 0f5883f..40b29f7 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -84,6 +84,40 @@ public:
+     /// Notify the cache that a new frame has been queued
+     void TickFrame();
+ 
++    bool HoldsNewer(PAddr addr, u32 size) const {
++        if (size == 0) {
++            return false;
++        }
++        const SurfaceInterval interval(addr, addr + size);
++        const auto range = dirty_regions.equal_range(interval);
++        return range.first != range.second;
++    }
++
++    Surface* DirtyTileOwner(PAddr addr, u32 size) {
++        if (size == 0) {
++            return nullptr;
++        }
++        const SurfaceInterval interval(addr, addr + size);
++        const auto range = dirty_regions.equal_range(interval);
++        if (range.first == range.second) {
++            return nullptr;
++        }
++        auto it = range.first;
++        const SurfaceInterval region = it->first;
++        const SurfaceId id = it->second;
++        if (++it != range.second) {
++            return nullptr;
++        }
++        if ((region & interval) != interval) {
++            return nullptr;
++        }
++        Surface& surface = slot_surfaces[id];
++        if (surface.type == SurfaceType::Fill) {
++            return nullptr;
++        }
++        return &surface;
++    }
++
+     /// Perform hardware accelerated texture copy according to the provided configuration
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_blit_helper.cpp b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
+index 957ce2e..350a771 100644
+--- a/src/video_core/renderer_vulkan/vk_blit_helper.cpp
++++ b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
+@@ -561,7 +561,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
+                            vk::DescriptorType::eStorageBuffer);
+ 
+     renderpass_cache.EndRendering();
+-    scheduler.Record([this, descriptor_set, copy, src_image = source.Image(),
++    scheduler.Record([this, descriptor_set, copy, buffer, src_image = source.Image(),
+                       extent = source.RealExtent(false)](vk::CommandBuffer cmdbuf) {
+         const vk::ImageMemoryBarrier pre_barrier = {
+             .srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+@@ -616,11 +616,21 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
+ 
+         cmdbuf.dispatch(copy.texture_rect.GetWidth() / 8, copy.texture_rect.GetHeight() / 8, 1);
+ 
++        const vk::BufferMemoryBarrier host_barrier = {
++            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
++            .dstAccessMask = vk::AccessFlagBits::eHostRead,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .buffer = buffer,
++            .offset = copy.buffer_offset,
++            .size = copy.buffer_size,
++        };
+         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                                    vk::PipelineStageFlagBits::eLateFragmentTests |
+-                                   vk::PipelineStageFlagBits::eTransfer,
+-                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
++                                   vk::PipelineStageFlagBits::eTransfer |
++                                   vk::PipelineStageFlagBits::eHost,
++                               {}, {}, host_barrier, post_barrier);
+     });
+     return true;
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6b753b8..341beab 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -8,14 +8,17 @@
+ #include "common/math_util.h"
+ #include "common/microprofile.h"
+ #include "common/settings.h"
++#include "core/arm/fastinterp/RemaskedPicture.h"
+ #include "core/core.h"
+ #include "core/loader/loader.h"
+ #include "core/memory.h"
++#include "video_core/custom_textures/material.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/renderer_vulkan/pica_to_vk.h"
+ #include "video_core/renderer_vulkan/renderer_vulkan.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/rasterizer_cache/utils.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture/texture_decode.h"
+ 
+@@ -141,10 +144,84 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+     update_queue.Flush();
+ }
+ 
+-RasterizerVulkan::~RasterizerVulkan() = default;
++void RasterizerVulkan::UpdateVisibilityDepth() {
++    using namespace MM3D::GlareDepth;
++    ++visibility_frame;
++    const auto requests = mailbox.Advance();
++    if (!requests.count &&
++        std::none_of(visibility_downloads.begin(), visibility_downloads.end(),
++                     [](const auto& tile) { return tile.base != 0; })) {
++        return;
++    }
++    const u64 completed = runtime.GetResourceFreeTick();
++    for (auto& tile : visibility_downloads) {
++        if (!tile.base || tile.tick > completed) {
++            continue;
++        }
++        const u64 age = visibility_frame - tile.submitted;
++        if (age <= MaxAge && tile.generation == runtime.DownloadGeneration()) {
++            runtime.InvalidateStaging(tile.staging);
++            Tile bytes{};
++            VideoCore::EncodeTexture(tile.info, tile.base, tile.base + TileBytes,
++                                     tile.staging.mapped, bytes, tile.convert);
++            mailbox.Publish(tile.base, bytes, age);
++        }
++        tile.base = 0;
++    }
++    size_t queued = 0;
++    auto enqueue_tile = [&](u32 base) {
++        if (queued >= 4) {
++            return;
++        }
++        if (std::any_of(visibility_downloads.begin(), visibility_downloads.end(),
++                        [base](const auto& t) { return t.base == base; })) {
++            return;
++        }
++        auto free_slot = std::find_if(visibility_downloads.begin(), visibility_downloads.end(),
++                                      [](const auto& t) { return !t.base; });
++        if (free_slot == visibility_downloads.end()) {
++            return;
++        }
++        if (!res_cache.HoldsNewer(base, TileBytes)) {
++            if (const auto* source = memory.GetPhysicalPointer(base)) {
++                Tile bytes{};
++                std::memcpy(bytes.data(), source, bytes.size());
++                mailbox.Publish(base, bytes, 0);
++            }
++            return;
++        }
++        auto* owner = res_cache.DirtyTileOwner(base, TileBytes);
++        if (!owner ||
++            (owner->pixel_format != VideoCore::PixelFormat::D24S8 &&
++             owner->pixel_format != VideoCore::PixelFormat::RGBA8) ||
++            !owner->is_tiled || owner->levels != 1 || (owner->addr % TileBytes)) {
++            return;
++        }
++        const auto info = owner->FromInterval({base, base + TileBytes});
++        if (info.addr != base || info.width != 8 || info.height != 8) {
++            return;
++        }
++        const auto staging = runtime.FindStaging(64 * owner->GetInternalBytesPerPixel(), false);
++        *free_slot = {base, runtime.GetResourceTick(), runtime.DownloadGeneration(),
++                      visibility_frame, info, staging, runtime.NeedsConversion(*owner)};
++        owner->Download({staging.offset, staging.size, owner->GetSubRect(info), 0}, staging, false);
++        ++queued;
++    };
++    for (size_t i = 0; i < requests.count; ++i) {
++        enqueue_tile(requests.bases[i]);
++    }
++    if (queued > 0) {
++        scheduler.Flush();
++    }
++}
++
++RasterizerVulkan::~RasterizerVulkan() {
++    MM3D::GlareDepth::mailbox.Reset();
++}
+ 
+ void RasterizerVulkan::TickFrame() {
+     scheduler.WaitWorker();
++    UpdateVisibilityDepth();
+     res_cache.TickFrame();
+ }
+ 
+@@ -602,6 +679,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+         fs_data_dirty = true;
+     }
+ 
++    const float picture_scale = using_color_fb && !shadow_rendering
++        ? MM3D::AzaharPicture::ClipScale(regs, pica.vs_setup, write_depth_fb) : 1.f;
++    if (vs_data.picture_scale != picture_scale) {
++        vs_data.picture_scale = picture_scale;
++        vs_data_dirty = true;
++    }
++
+     // Sync and bind the texture surfaces
+     SyncTextureUnits(framebuffer);
+     SyncUtilityTextures(framebuffer);
+@@ -721,7 +805,24 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+ 
+         // Bind the texture provided by the rasterizer cache
+         Surface& surface = res_cache.GetTextureSurface(texture);
+-        Sampler& sampler = res_cache.GetSampler(texture.config);
++        auto sample_config = texture.config;
++        if (surface.IsCustom() && surface.material &&
++            (surface.material->hash == 0xa4890349af9fffb4ULL ||
++             surface.material->hash == 0xe2cebcB19da2608fULL)) {
++            // The ReMasked atlas has antialiased edges at its replacement
++            // resolution. Do not point-sample those subpixels like the stock atlas.
++            using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
++            static bool reported_hud_sampling = false;
++            if (!reported_hud_sampling) {
++                LOG_WARNING(Render_Vulkan, "ReMasked HUD atlas: previous filters min={} mag={} lod={}-{}",
++                            unsigned(sample_config.min_filter.Value()), unsigned(sample_config.mag_filter.Value()),
++                            unsigned(sample_config.lod.min_level.Value()), unsigned(sample_config.lod.max_level.Value()));
++                reported_hud_sampling = true;
++            }
++            sample_config.min_filter.Assign(Filter::Linear);
++            sample_config.mag_filter.Assign(Filter::Linear);
++        }
++        Sampler& sampler = res_cache.GetSampler(sample_config);
+         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+         const bool is_feedback_loop = color_view == surface.FramebufferView();
+         const vk::ImageView texture_view =
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 3c7ebb5..fa892bc 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -9,6 +9,7 @@
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_render_manager.h"
+ #include "video_core/renderer_vulkan/vk_stream_buffer.h"
++#include "mm3d/glare_depth.h"
+ #include "video_core/renderer_vulkan/vk_texture_runtime.h"
+ 
+ namespace Frontend {
+@@ -123,6 +124,16 @@ private:
+     PipelineCache pipeline_cache;
+     TextureRuntime runtime;
+     RasterizerCache res_cache;
++    struct VisibilityDownload {
++        u32 base{};
++        u64 tick{}, generation{}, submitted{};
++        VideoCore::SurfaceParams info{};
++        VideoCore::StagingData staging{};
++        bool convert{};
++    };
++    std::array<VisibilityDownload, MM3D::GlareDepth::Capacity> visibility_downloads{};
++    u64 visibility_frame{};
++    void UpdateVisibilityDepth();
+ 
+     VertexLayout software_layout;
+     std::array<u32, 16> binding_offsets{};
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+index 640b8f7..fda2118 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+@@ -174,6 +174,23 @@ void StreamBuffer::Commit(u32 size) {
+     watch.tick = scheduler.CurrentTick();
+ }
+ 
++void StreamBuffer::Invalidate(u32 range_offset, u32 size) {
++    if (is_coherent || size == 0) {
++        return;
++    }
++    const vk::DeviceSize atom = instance.NonCoherentAtomSize();
++    const vk::DeviceSize aligned_offset = Common::AlignDown(vk::DeviceSize{range_offset}, atom);
++    const vk::DeviceSize aligned_end =
++        std::min(static_cast<vk::DeviceSize>(stream_buffer_size),
++                 Common::AlignUp(vk::DeviceSize{range_offset} + size, atom));
++    const vk::MappedMemoryRange range = {
++        .memory = memory,
++        .offset = aligned_offset,
++        .size = aligned_end - aligned_offset,
++    };
++    instance.GetDevice().invalidateMappedMemoryRanges(range);
++}
++
+ void StreamBuffer::CreateBuffers(u64 preferred_size) {
+     const vk::Device device = instance.GetDevice();
+     const auto memory_properties = instance.GetPhysicalDevice().getMemoryProperties();
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.h b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+index 6b56210..f75aca0 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.h
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+@@ -40,6 +40,9 @@ public:
+     /// Ensures that "size" bytes of memory are available to the GPU, potentially recording a copy.
+     void Commit(u32 size);
+ 
++    /// Invalidates host cache for a completed asynchronous download range.
++    void Invalidate(u32 range_offset, u32 size);
++
+     vk::Buffer Handle() const noexcept {
+         return buffer;
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index 62c577d..c23f70d 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -304,6 +304,9 @@ TextureRuntime::~TextureRuntime() = default;
+ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
+     StreamBuffer& buffer = upload ? upload_buffer : download_buffer;
+     const auto [data, offset, invalidate] = buffer.Map(size, 16);
++    if (!upload && invalidate) {
++        ++download_generation;
++    }
+     return VideoCore::StagingData{
+         .size = size,
+         .offset = offset,
+@@ -311,6 +314,10 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
+     };
+ }
+ 
++void TextureRuntime::InvalidateStaging(const VideoCore::StagingData& staging) {
++    download_buffer.Invalidate(staging.offset, staging.size);
++}
++
+ u64 TextureRuntime::GetResourceTick() {
+     return scheduler.GetMasterSemaphore()->CurrentTick();
+ }
+@@ -1069,9 +1076,11 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
+ }
+ 
+ void Surface::Download(const VideoCore::BufferTextureCopy& download,
+-                       const VideoCore::StagingData& staging) {
++                       const VideoCore::StagingData& staging, bool wait) {
+     SCOPE_EXIT({
+-        scheduler.Finish();
++        if (wait) {
++            scheduler.Finish();
++        }
+         runtime.download_buffer.Commit(staging.size);
+     });
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index b10fd4d..06f4834 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -144,6 +144,12 @@ public:
+     /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
+     VideoCore::StagingData FindStaging(u32 size, bool upload);
+ 
++    u64 DownloadGeneration() const noexcept {
++        return download_generation;
++    }
++
++    void InvalidateStaging(const VideoCore::StagingData& staging);
++
+     /// Attempts to reinterpret a rectangle of source to another rectangle of dest
+     bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+ 
+@@ -179,6 +185,7 @@ private:
+     StreamBuffer upload_buffer;
+     StreamBuffer download_buffer;
+     u32 num_swapchain_images;
++    u64 download_generation{1};
+ };
+ 
+ class Surface : public VideoCore::SurfaceBase {
+@@ -260,7 +267,7 @@ public:
+ 
+     /// Downloads pixel data to staging from a rectangle region of the surface texture
+     void Download(const VideoCore::BufferTextureCopy& download,
+-                  const VideoCore::StagingData& staging);
++                  const VideoCore::StagingData& staging, bool wait = true);
+ 
+     /// Scales up the surface to match the new resolution scale and sample-count.
+     void ScaleUp(u32 new_scale, u8 new_sample_count);
+diff --git a/src/video_core/shader/generator/glsl_shader_gen.cpp b/src/video_core/shader/generator/glsl_shader_gen.cpp
+index 19c82bf..3953f50 100644
+--- a/src/video_core/shader/generator/glsl_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_shader_gen.cpp
+@@ -35,6 +35,7 @@ layout (binding = 1, std140) uniform vs_data {
+ #endif
+     bool enable_clip1;
+     bool flip_viewport;
++    float picture_scale;
+     vec4 clip_coef;
+ )"
+ #ifdef ENABLE_FREECAM
+@@ -72,10 +73,10 @@ vec4 ApplyFreeCam(vec4 clip_pos) {
+ 
+ #ifdef ENABLE_FREECAM
+ constexpr std::string_view PositionOutput =
+-    "    gl_Position = ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w));\n";
++    "    gl_Position = ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y * picture_scale, -vtx_pos.z, vtx_pos.w));\n";
+ #else
+ constexpr std::string_view PositionOutput =
+-    "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
++    "    gl_Position = vec4(vtx_pos.x, vtx_pos.y * picture_scale, -vtx_pos.z, vtx_pos.w);\n";
+ #endif
+ 
+ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
+diff --git a/src/video_core/shader/generator/shader_uniforms.h b/src/video_core/shader/generator/shader_uniforms.h
+index 7d01d71..29fa981 100644
+--- a/src/video_core/shader/generator/shader_uniforms.h
++++ b/src/video_core/shader/generator/shader_uniforms.h
+@@ -72,6 +72,7 @@ static_assert(sizeof(FSUniformData) < 16384,
+ struct VSUniformData {
+     u32 enable_clip1;
+     u32 flip_viewport;
++    float picture_scale = 1.f;
+     alignas(16) Common::Vec4f clip_coef;
+ #ifdef ENABLE_FREECAM
+     alignas(16) std::array<Common::Vec4f, 4> freecam_matrix{

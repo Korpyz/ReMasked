@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include "mm3d/glare_depth.h"
 #include "mm3d/glare_depth_tiles.h"
 
 namespace {
@@ -44,6 +45,35 @@ int main() {
     const std::uint32_t fresh = cache.Read(0x1f000100, 1000 + 8333, fill);
     Check(fetches == 5 && fresh == (seed ^ 0x1f000100u), "expired tile refetches after one 120 Hz frame");
 
-    std::cout << "GlareDepthTiles tests passed.\n";
+    // Asynchronous glare depth mailbox tests (used on Android RF & iOS/tvOS).
+    auto& mb = MM3D::GlareDepth::mailbox;
+    mb.Reset();
+    Check(!mb.Read(0x185aa86c).has_value(), "cold mailbox returns empty and records request");
+    Check(!mb.Read(0x185aa870).has_value(), "second read in same tile deduplicates request");
+    const auto req = mb.Advance();
+    Check(req.count == 1 && req.bases[0] == 0x185aa800u, "Advance yields deduplicated tile base");
+
+    MM3D::GlareDepth::Tile tile{};
+    tile[0x6c] = 0x78;
+    tile[0x6d] = 0x56;
+    tile[0x6e] = 0x34;
+    tile[0x6f] = 0x12;
+    mb.Publish(0x185aa800u, tile, 1);
+    const auto hit = mb.Read(0x185aa86c);
+    Check(hit.has_value() && *hit == 0x12345678u, "published async tile is returned immediately");
+
+    // Older publication does not overwrite a newer tile.
+    MM3D::GlareDepth::Tile stale_tile{};
+    mb.Publish(0x185aa800u, stale_tile, 2);
+    Check(*mb.Read(0x185aa86c) == 0x12345678u, "older completion does not overwrite newer tile");
+
+    // Tile expires after more than MaxAge frames.
+    for (u64 i = 0; i <= MM3D::GlareDepth::MaxAge; ++i) {
+        mb.Advance();
+    }
+    Check(!mb.Read(0x185aa86c).has_value(), "tile expires after >MaxAge frames");
+    mb.Reset();
+
+    std::cout << "GlareDepthTiles & GlareDepth mailbox tests passed.\n";
     return 0;
 }

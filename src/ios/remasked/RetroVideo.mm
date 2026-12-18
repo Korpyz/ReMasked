@@ -48,26 +48,71 @@ bool RetroVideo::start(const retro_hw_render_context_negotiation_interface_vulka
     interface.queue_index = context.queue_family_index;
     interface.get_device_proc_addr = vkGetDeviceProcAddr;
     interface.get_instance_proc_addr = vkGetInstanceProcAddr;
+    for (uint32_t i = 0; i < kSlotCount; ++i) {
+        slots[i] = {};
+        VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(interface.device, &fenceInfo, nullptr, &slots[i].vkDone) != VK_SUCCESS) {
+            stop();
+            return false;
+        }
+    }
+    writeSlot = 0;
+    latestSlot = -1;
+    previousSlot = -1;
+    submitCount = 0;
+    lastPresentedSubmitCount = 0;
+
     interface.set_image = [](void* host, const retro_vulkan_image* frame, uint32_t count,
                              const VkSemaphore* semaphores, uint32_t) {
         auto& self = *static_cast<RetroVideo*>(host);
-        if (count) {
-            std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            submit.waitSemaphoreCount = count;
-            submit.pWaitSemaphores = semaphores;
-            submit.pWaitDstStageMask = stages.data();
-            vkQueueSubmit(self.interface.queue, 1, &submit, VK_NULL_HANDLE);
+        auto& slot = self.slots[self.writeSlot];
+        if (slot.vkPending && slot.vkDone != VK_NULL_HANDLE) {
+            vkWaitForFences(self.interface.device, 1, &slot.vkDone, VK_TRUE, UINT64_MAX);
+            vkResetFences(self.interface.device, 1, &slot.vkDone);
+            slot.vkPending = false;
         }
-        self.image = frame ? frame->create_info.image : VK_NULL_HANDLE;
+        std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.waitSemaphoreCount = count;
+        submit.pWaitSemaphores = count ? semaphores : nullptr;
+        submit.pWaitDstStageMask = count ? stages.data() : nullptr;
+        if (slot.vkDone != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lock(self.queueMutex);
+            if (vkQueueSubmit(self.interface.queue, 1, &submit, slot.vkDone) == VK_SUCCESS) {
+                slot.vkPending = true;
+            }
+        }
+        slot.image = frame ? frame->create_info.image : VK_NULL_HANDLE;
+        self.previousSlot = self.latestSlot;
+        self.latestSlot = int(self.writeSlot);
+        self.writeSlot = (self.writeSlot + 1) % kSlotCount;
+        self.submitCount++;
     };
-    interface.get_sync_index = [](void*) -> uint32_t { return 0; };
-    interface.get_sync_index_mask = [](void*) -> uint32_t { return 1; };
+    interface.get_sync_index = [](void* host) -> uint32_t {
+        return static_cast<RetroVideo*>(host)->writeSlot;
+    };
+    interface.get_sync_index_mask = [](void*) -> uint32_t {
+        return (1u << kSlotCount) - 1u;
+    };
     interface.wait_sync_index = [](void* host) {
-        vkQueueWaitIdle(static_cast<RetroVideo*>(host)->interface.queue);
+        auto& self = *static_cast<RetroVideo*>(host);
+        auto& slot = self.slots[self.writeSlot];
+        if (slot.metalDone) {
+            [slot.metalDone waitUntilCompleted];
+            slot.metalDone = nil;
+        }
+        if (slot.vkPending && slot.vkDone != VK_NULL_HANDLE) {
+            vkWaitForFences(self.interface.device, 1, &slot.vkDone, VK_TRUE, UINT64_MAX);
+            vkResetFences(self.interface.device, 1, &slot.vkDone);
+            slot.vkPending = false;
+        }
     };
-    interface.lock_queue = [](void*) {};
-    interface.unlock_queue = [](void*) {};
+    interface.lock_queue = [](void* host) {
+        static_cast<RetroVideo*>(host)->queueMutex.lock();
+    };
+    interface.unlock_queue = [](void* host) {
+        static_cast<RetroVideo*>(host)->queueMutex.unlock();
+    };
     interface.set_command_buffers = [](void* host, uint32_t count, const VkCommandBuffer* buffers) {
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = count;
@@ -77,14 +122,47 @@ bool RetroVideo::start(const retro_hw_render_context_negotiation_interface_vulka
     return true;
 }
 
+void RetroVideo::waitIdle() {
+    for (uint32_t i = 0; i < kSlotCount; ++i) {
+        if (slots[i].metalDone) {
+            [slots[i].metalDone waitUntilCompleted];
+            slots[i].metalDone = nil;
+        }
+        if (interface.device != VK_NULL_HANDLE && slots[i].vkPending &&
+            slots[i].vkDone != VK_NULL_HANDLE) {
+            vkWaitForFences(interface.device, 1, &slots[i].vkDone, VK_TRUE, UINT64_MAX);
+            vkResetFences(interface.device, 1, &slots[i].vkDone);
+            slots[i].vkPending = false;
+        }
+        slots[i].image = VK_NULL_HANDLE;
+    }
+    latestSlot = -1;
+    previousSlot = -1;
+    submitCount = 0;
+    lastPresentedSubmitCount = 0;
+}
+
 void RetroVideo::stop() {
+    waitIdle();
     if (interface.device) {
         vkDeviceWaitIdle(interface.device);
+        for (uint32_t i = 0; i < kSlotCount; ++i) {
+            if (slots[i].vkDone != VK_NULL_HANDLE) {
+                vkDestroyFence(interface.device, slots[i].vkDone, nullptr);
+            }
+            slots[i] = {};
+        }
         vkDestroyDevice(interface.device, nullptr);
+    } else {
+        for (uint32_t i = 0; i < kSlotCount; ++i) slots[i] = {};
     }
     if (interface.instance) vkDestroyInstance(interface.instance, nullptr);
     interface = {};
-    image = VK_NULL_HANDLE;
+    writeSlot = 0;
+    latestSlot = -1;
+    previousSlot = -1;
+    submitCount = 0;
+    lastPresentedSubmitCount = 0;
     softwareTexture = nil;
     textureSize = CGSizeMake(400, 240);
 }
@@ -107,15 +185,33 @@ CGRect RetroVideo::fit(CGRect frame, double width, double height) {
                       CGRectGetMidY(frame) - contentHeight * .5, contentWidth, contentHeight);
 }
 
-bool RetroVideo::present(MTKView* phone, MTKView* external, bool dual, PresentTiming* timing) {
+bool RetroVideo::present(MTKView* phone, MTKView* external, bool dual, PresentTiming* timing,
+                         bool preferLatest) {
     id<MTLTexture> texture = softwareTexture;
-    if (image != VK_NULL_HANDLE) {
-        const double waitStarted = timing ? CACurrentMediaTime() : 0;
-        vkQueueWaitIdle(interface.queue);
-        if (timing) timing->vulkanWaitMs = (CACurrentMediaTime() - waitStarted) * 1000;
-        id<MTLTexture> native = nil;
-        vkGetMTLTextureMVK(image, &native);
-        texture = native;
+    int presentSlot = -1;
+    if (interface.device != VK_NULL_HANDLE) {
+        const bool newSubmission = submitCount != lastPresentedSubmitCount;
+        lastPresentedSubmitCount = submitCount;
+        presentSlot = (!newSubmission || preferLatest || previousSlot < 0) ? latestSlot : previousSlot;
+        if (presentSlot >= 0 && slots[presentSlot].image != VK_NULL_HANDLE) {
+            auto& slot = slots[presentSlot];
+            if (slot.vkPending && slot.vkDone != VK_NULL_HANDLE) {
+                const double waitStarted = timing ? CACurrentMediaTime() : 0;
+                vkWaitForFences(interface.device, 1, &slot.vkDone, VK_TRUE, UINT64_MAX);
+                vkResetFences(interface.device, 1, &slot.vkDone);
+                slot.vkPending = false;
+                if (timing) timing->vulkanWaitMs = (CACurrentMediaTime() - waitStarted) * 1000;
+            }
+            if (slot.metalDone) {
+                const double waitStarted = timing ? CACurrentMediaTime() : 0;
+                [slot.metalDone waitUntilCompleted];
+                slot.metalDone = nil;
+                if (timing) timing->metalWaitMs = (CACurrentMediaTime() - waitStarted) * 1000;
+            }
+            id<MTLTexture> native = nil;
+            vkGetMTLTextureMVK(slot.image, &native);
+            texture = native;
+        }
     }
     if (!texture) return false;
     const CGSize nextSize = CGSizeMake(texture.width, texture.height);
@@ -185,9 +281,12 @@ bool RetroVideo::present(MTKView* phone, MTKView* external, bool dual, PresentTi
     if (external) draw(external, false, true);
     if (!external || dual) draw(phone, dual, false);
     [commands commit];
-    // The libretro core can overwrite the same Vulkan image on the next tick.
-    const double waitStarted = timing ? CACurrentMediaTime() : 0;
-    [commands waitUntilCompleted];
-    if (timing) timing->metalWaitMs = (CACurrentMediaTime() - waitStarted) * 1000;
+    if (presentSlot >= 0) {
+        slots[presentSlot].metalDone = commands;
+    } else {
+        const double waitStarted = timing ? CACurrentMediaTime() : 0;
+        [commands waitUntilCompleted];
+        if (timing) timing->metalWaitMs = (CACurrentMediaTime() - waitStarted) * 1000;
+    }
     return sizeChanged;
 }
