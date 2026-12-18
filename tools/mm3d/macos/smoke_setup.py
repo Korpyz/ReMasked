@@ -7,9 +7,9 @@ import tempfile
 
 
 def check(package):
-    with tempfile.TemporaryDirectory(prefix='Dekui setup smoke ') as tmp:
+    with tempfile.TemporaryDirectory(prefix='Majora-ReMasked setup smoke ') as tmp:
         subprocess.run(['ditto', '-x', '-k', str(package.resolve()), tmp], check=True)
-        root = Path(tmp) / 'dekui'
+        root = Path(tmp) / 'Majora-ReMasked'
         python = root / 'Majora ReMasked.app/Contents/Resources/runtime/python/bin/python3'
         subprocess.run([str(python), '-E', '-s', '-B', str(root / 'Majora ReMasked.app/Contents/Resources/tools/mm3d/package_setup_check.py')], cwd=tmp, check=True, timeout=30)
         helper = root / 'Majora ReMasked.app/Contents/Resources/tools/mm3d/graphical_setup.py'

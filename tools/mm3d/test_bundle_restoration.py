@@ -61,10 +61,10 @@ class RestorationBundleTests(unittest.TestCase):
                         target=root/'unpacked'/member.name;target.parent.mkdir(parents=True,exist_ok=True)
                         target.write_bytes(archive.extractfile(member).read())
                 import sys
-                subprocess.run([sys.executable,'-E','-s',str(root/'unpacked/dekui/tools/mm3d/package_setup_check.py')],check=True,capture_output=True)
-                self.assertEqual(archive.extractfile('dekui/resources/mm3d/defaults/presentation.json').read(),
+                subprocess.run([sys.executable,'-E','-s',str(root/'unpacked/Majora-ReMasked/tools/mm3d/package_setup_check.py')],check=True,capture_output=True)
+                self.assertEqual(archive.extractfile('Majora-ReMasked/resources/mm3d/defaults/presentation.json').read(),
                                  (ROOT/'resources/mm3d/defaults/presentation.json').read_bytes())
                 for name in FILES:
-                    self.assertEqual(archive.extractfile('dekui/resources/mm3d/project-restoration/'+name).read(),
+                    self.assertEqual(archive.extractfile('Majora-ReMasked/resources/mm3d/project-restoration/'+name).read(),
                                      (ROOT/'resources/mm3d/project-restoration'/name).read_bytes())
                 self.assertFalse(any(n.endswith(('.cci','.3ds')) for n in archive.getnames()))

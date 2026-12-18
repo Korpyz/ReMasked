@@ -10,10 +10,10 @@ import zipfile
 def check(package):
     if os.name != 'nt':
         raise RuntimeError('Packaged Windows runtime smoke check must run on Windows')
-    with tempfile.TemporaryDirectory(prefix='Dekui setup smoke ') as tmp:
+    with tempfile.TemporaryDirectory(prefix='Majora-ReMasked setup smoke ') as tmp:
         with zipfile.ZipFile(package) as archive:
             archive.extractall(tmp)
-        root = Path(tmp) / 'dekui'
+        root = Path(tmp) / 'Majora-ReMasked'
         if not (root / 'Qt6Network.dll').is_file():
             raise RuntimeError('Missing Qt6Network.dll required for 120 FPS patch download')
         if not any((root / 'plugins/tls').glob('*.dll')):

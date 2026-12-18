@@ -48,8 +48,8 @@ def package(bundle, output, python_archive):
         raise ValueError('Missing deployed azahar.app')
     if not (bundle / 'Contents/PlugIns/platforms/libqcocoa.dylib').is_file():
         raise ValueError('Missing deployed Qt Cocoa plugin')
-    with tempfile.TemporaryDirectory(prefix='dekui-macos-package-') as tmp:
-        root = Path(tmp) / 'dekui'; root.mkdir()
+    with tempfile.TemporaryDirectory(prefix='remasked-macos-package-') as tmp:
+        root = Path(tmp) / 'Majora-ReMasked'; root.mkdir()
         app = root / 'Majora ReMasked.app'
         shutil.copytree(bundle, app, symlinks=True)
         info = app / 'Contents/Info.plist'

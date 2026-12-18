@@ -42,11 +42,11 @@ def install(archive, destination, architecture='x64'):
     # Explicitly add our helper directory; do not enable import site or pip.
     with (destination / PTH).open('w', encoding='utf-8', newline='\n') as path_file:
         path_file.write('python313.zip\n.\n../../tools/mm3d\n')
-    (destination / 'DEKUI-NOTICE.txt').write_text(
+    (destination / 'REMASKED-NOTICE.txt').write_text(
         f'CPython {VERSION}, official Windows {architecture} embeddable distribution.\n'
         f'Source: {source_url}\nOriginal archive SHA256: {digest}\n'
         'License and dependency notices: LICENSE.txt\n'
-        'Dekui changes only python313._pth to add its setup helper directory.\n', encoding='utf-8')
+        'Majora ReMasked changes only python313._pth to add its setup helper directory.\n', encoding='utf-8')
 
 
 def download(output, architecture='x64'):

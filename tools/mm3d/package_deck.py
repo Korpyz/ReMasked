@@ -20,7 +20,7 @@ def package(appimage, output):
     verify_layout_policy(ROOT / 'resources/mm3d')
     if output.exists(): raise ValueError('Refusing to overwrite package')
     with tempfile.TemporaryDirectory() as tmp:
-        root=Path(tmp)/'dekui';root.mkdir()
+        root=Path(tmp)/'Majora-ReMasked';root.mkdir()
         shutil.copy2(appimage,root/'Majora-ReMasked.AppImage');(root/'Majora-ReMasked.AppImage').chmod(0o755)
         shutil.copy2(ROOT/'resources/mm3d/release-docs/README.md',root/'README.md')
         for name in ('CHANGELOG.md','CREDITS.md','KNOWN_ISSUES.md', 'INSTALL.md'):

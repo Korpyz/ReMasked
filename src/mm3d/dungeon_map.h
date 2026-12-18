@@ -382,7 +382,7 @@ struct Hook {
             auto n=m.Read(e.object+0x2c8),cap=m.Read(e.object+0x2c4),pos=m.Read(e.object+0x2b8),size=m.Read(e.object+0x2c0);
             if(!n||!cap||!pos||!size||*n>*cap||*n>4096||!NativeInventory::Pointer(*pos,*n*12)||!NativeInventory::Pointer(*size,*n*12))return;
             const auto p=frame[Map];
-            for(U32 i=0;i<*n;++i)for(auto [at,offset]:std::array<std::pair<U32,float>,4>{{{*pos+i*12,p.x},{*pos+i*12+4,p.y},{*size+i*12,0},{*size+i*12+4,0}}}){
+            for(U32 i=0;i<*n;++i)for(auto [at,offset]:std::array<std::pair<U32,float>,4>{{{*pos+i*12,p.x},{*pos+i*12+4,p.y},{*size+i*12,0.f},{*size+i*12+4,0.f}}}){
                 auto bits=m.Read(at);if(!bits)return;float v=std::bit_cast<float>(*bits),result=v*p.scale+offset;
                 if(!std::isfinite(v)||!std::isfinite(result)||!helper.Stage(m,writes,at,std::bit_cast<U32>(result)))return;
             }

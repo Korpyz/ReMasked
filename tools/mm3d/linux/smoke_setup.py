@@ -8,10 +8,10 @@ import tempfile
 
 
 def check(package):
-    with tempfile.TemporaryDirectory(prefix='Dekui importer smoke ') as folder:
+    with tempfile.TemporaryDirectory(prefix='Majora-ReMasked importer smoke ') as folder:
         with tarfile.open(package) as archive:
             archive.extractall(folder, filter='data')
-        root = Path(folder) / 'dekui'
+        root = Path(folder) / 'Majora-ReMasked'
         python = root / 'runtime/tp-python/python/bin/python3'
         env = dict(os.environ, PATH='/usr/bin:/bin', PYTHONHOME='/nonexistent', PYTHONPATH='/nonexistent')
         subprocess.run([str(python), '-E', '-s', '-B', str(root / 'tools/mm3d/package_setup_check.py')],

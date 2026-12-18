@@ -268,7 +268,7 @@ void ApplyIcon() {
             return;
     }
     const QString applications = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/applications/");
-    for (const auto& name : {QStringLiteral("io.github.tgacquin.dekui.desktop"), QStringLiteral("majora-remasked.desktop")}) {
+    for (const auto& name : {QStringLiteral("io.github.otpr26.remasked.desktop"), QStringLiteral("majora-remasked.desktop"), QStringLiteral("io.github.tgacquin.dekui.desktop")}) {
         const auto path = applications + name;
         QFile input(path);
         if (!input.open(QIODevice::ReadOnly)) continue;

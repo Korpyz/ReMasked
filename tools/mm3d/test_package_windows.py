@@ -43,7 +43,7 @@ class WindowsPackageTest(unittest.TestCase):
             presentation = (package_windows.ROOT / 'resources/mm3d/defaults/presentation.json').read_bytes()
             (repo / 'resources/mm3d/defaults/presentation.json').write_bytes(presentation)
             fixture_runtime(repo)
-            output = root / 'dekui.zip'
+            output = root / 'Majora-ReMasked.zip'
             python_archive = root / 'python.zip'
             digest = fixture_archive(python_archive)
             with patch.object(package_windows, 'ROOT', repo), patch.object(windows_python, 'SHA256', digest):
@@ -61,25 +61,25 @@ class WindowsPackageTest(unittest.TestCase):
                 names = set(archive.namelist())
                 archive.extractall(root/'unpacked')
                 import subprocess, sys
-                subprocess.run([sys.executable,'-E','-s',str(root/'unpacked/dekui/tools/mm3d/package_setup_check.py')], check=True, capture_output=True)
-                self.assertEqual(archive.read('dekui/resources/mm3d/defaults/presentation.json'), presentation)
-                self.assertIn('dekui/Majora-ReMasked.exe', names)
-                self.assertEqual(archive.read('dekui/README.md'),
+                subprocess.run([sys.executable,'-E','-s',str(root/'unpacked/Majora-ReMasked/tools/mm3d/package_setup_check.py')], check=True, capture_output=True)
+                self.assertEqual(archive.read('Majora-ReMasked/resources/mm3d/defaults/presentation.json'), presentation)
+                self.assertIn('Majora-ReMasked/Majora-ReMasked.exe', names)
+                self.assertEqual(archive.read('Majora-ReMasked/README.md'),
                                  (repo / 'resources/mm3d/release-docs/README.md').read_bytes())
-                self.assertNotIn('dekui/INSTALL.txt', names)
-                self.assertNotIn('dekui/SOURCE.md', names)
+                self.assertNotIn('Majora-ReMasked/INSTALL.txt', names)
+                self.assertNotIn('Majora-ReMasked/SOURCE.md', names)
                 for name in ('CHANGELOG.md', 'CREDITS.md', 'KNOWN_ISSUES.md', 'INSTALL.md'):
-                    self.assertEqual(archive.read('dekui/' + name), (repo / 'resources/mm3d/release-docs' / name).read_bytes())
-                self.assertNotIn('dekui/README.txt', names)
-                self.assertIn('dekui/runtime/python/python.exe', names)
-                self.assertIn('dekui/runtime/python/LICENSE.txt', names)
-                self.assertEqual(archive.read('dekui/runtime/python/python313._pth'),
+                    self.assertEqual(archive.read('Majora-ReMasked/' + name), (repo / 'resources/mm3d/release-docs' / name).read_bytes())
+                self.assertNotIn('Majora-ReMasked/README.txt', names)
+                self.assertIn('Majora-ReMasked/runtime/python/python.exe', names)
+                self.assertIn('Majora-ReMasked/runtime/python/LICENSE.txt', names)
+                self.assertEqual(archive.read('Majora-ReMasked/runtime/python/python313._pth'),
                                  b'python313.zip\n.\n../../tools/mm3d\n')
-                self.assertNotIn('dekui/SHA256SUMS', names)
-                self.assertIn('dekui/plugins/platforms/qwindows.dll', names)
-                self.assertIn('dekui/tools/mm3d/graphical_setup.py', names)
+                self.assertNotIn('Majora-ReMasked/SHA256SUMS', names)
+                self.assertIn('Majora-ReMasked/plugins/platforms/qwindows.dll', names)
+                self.assertIn('Majora-ReMasked/tools/mm3d/graphical_setup.py', names)
                 for name in ('code.bps', 'exheader.bin', 'LICENSE.md', 'NOTICE.txt', 'SOURCE.tar.gz'):
-                    self.assertIn('dekui/resources/mm3d/project-restoration/' + name, names)
+                    self.assertIn('Majora-ReMasked/resources/mm3d/project-restoration/' + name, names)
                 self.assertFalse(any('/user/' in n or '/game/' in n or '/restoration/' in n or n.endswith('debug.exe') for n in names))
 
     def test_rejects_missing_runtime(self):

@@ -8,7 +8,7 @@ Project Restoration and the required HUD layouts are included. Optional custom t
 
 ## Windows
 
-1. Extract `Majora-ReMasked-Windows-x64.zip` into a writable location and open the `dekui` folder.
+1. Extract `Majora-ReMasked-Windows-x64.zip` into a writable location and open the `Majora-ReMasked` folder.
 2. Keep `Majora-ReMasked.exe`, its DLLs, and the `plugins`, `tools`, `resources`, and `runtime` folders together.
 3. Open `Majora-ReMasked.exe` and select your game from the startup screen.
 
@@ -16,7 +16,7 @@ Windows 10/11 x64 and a Vulkan-capable graphics driver are required. Python is b
 
 ## Linux
 
-1. Extract `Majora-ReMasked-Linux-x86_64.tar.gz` and open the `dekui` folder. If downloading a build artifact from Actions, extract its outer ZIP first.
+1. Extract `Majora-ReMasked-Linux-x86_64.tar.gz` and open the `Majora-ReMasked` folder. If downloading a build artifact from Actions, extract its outer ZIP first.
 2. Put the extracted folder somewhere writable under your home directory. Keep `Majora-ReMasked.AppImage`, `tools`, and `resources` together.
 3. Make the AppImage executable if needed; select your game from its startup screen.
 4. Launch `Majora-ReMasked.AppImage`.

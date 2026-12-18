@@ -12,8 +12,8 @@ copied there and verified before use. The old folder remains as a backup.
 Existing Application Support data is never overwritten by a portable copy.
 macOS may ask for access to external game/texture folders you select.
 
-Settings is available on the startup screen. During gameplay, use the DekUI
-Fork > Settings menu or Command-comma. F1 also works. On a controller, press
+Settings is available on the startup screen. During gameplay, use the Majora
+ReMasked > Settings menu or Command-comma. F1 also works. On a controller, press
 Start + Select together; menu confirmation follows your saved game bindings.
 
 Settings > Graphics contains custom texture-folder selection. Point it at your

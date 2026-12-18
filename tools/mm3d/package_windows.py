@@ -24,7 +24,7 @@ def package(bundle, output, python_archive, architecture='x64', strip_tool=None)
     if any(p.is_file() and p.name.lower() == 'sdl2.dll' for p in bundle.iterdir()):
         raise ValueError('Unexpected SDL2.dll in Windows bundle. Build with bundled static SDL2.')
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / 'dekui'; root.mkdir()
+        root = Path(tmp) / 'Majora-ReMasked'; root.mkdir()
         shutil.copy2(bundle / 'azahar.exe', root / 'Majora-ReMasked.exe')
         if strip_tool:
             subprocess.run([str(strip_tool), '--strip-unneeded',

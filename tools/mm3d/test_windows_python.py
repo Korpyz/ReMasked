@@ -21,7 +21,7 @@ class WindowsPythonTests(unittest.TestCase):
             digest = fixture_archive(archive)
             with patch.object(runtime, 'ARM64_SHA256', digest):
                 runtime.install(archive, root / 'runtime', 'arm64')
-                notice = (root / 'runtime/DEKUI-NOTICE.txt').read_text()
+                notice = (root / 'runtime/REMASKED-NOTICE.txt').read_text()
                 self.assertIn('Windows arm64', notice)
                 self.assertIn('embed-arm64.zip', notice)
             with patch.object(runtime, 'SHA256', digest):
@@ -42,7 +42,7 @@ class WindowsPythonTests(unittest.TestCase):
                              'python313.zip\n.\n../../tools/mm3d\n')
             self.assertEqual((root / 'runtime/python/LICENSE.txt').read_text(),
                              'official fixture LICENSE.txt')
-            self.assertIn(digest, (root / 'runtime/python/DEKUI-NOTICE.txt').read_text())
+            self.assertIn(digest, (root / 'runtime/python/REMASKED-NOTICE.txt').read_text())
 
     def test_bad_hash_and_incomplete_archive_fail_before_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:

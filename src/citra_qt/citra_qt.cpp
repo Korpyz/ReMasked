@@ -5045,7 +5045,7 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     QCoreApplication::setApplicationName(QStringLiteral("Azahar"));
 #ifdef ENABLE_MM3D_GAME_FOLDER
     QCoreApplication::setApplicationName(QStringLiteral("Majora ReMasked"));
-    QGuiApplication::setDesktopFileName(QStringLiteral("io.github.tgacquin.dekui"));
+    QGuiApplication::setDesktopFileName(QStringLiteral("io.github.otpr26.remasked"));
 #else
     QGuiApplication::setDesktopFileName(QStringLiteral("org.azahar_emu.Azahar"));
 #endif
