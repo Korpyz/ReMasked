@@ -40,7 +40,7 @@ if (BUNDLE_TARGET_EXECUTE)
                 symlink_safe_copy("${qtpaths_executable}" "${windeployqt_dir}/qtpaths.exe")
                 symlink_safe_copy("${QT_HOST_PATH}/bin/Qt6Core.dll" "${windeployqt_dir}")
 
-                if (EXISTS "${QT_TARGET_PATH}/share/qt6")
+                if (EXISTS "${QT_TARGET_PATH}/share/qt6/plugins")
                     # Unix-style Qt; we need to wire up the paths manually.
                     file(WRITE "${windeployqt_dir}/qt.conf" "\
                         [Paths]\n

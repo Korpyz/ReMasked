@@ -31,6 +31,30 @@ if qt_plugins:
 run('cmake', '--build', str(build), '--parallel', '4')
 run('ctest', '--test-dir', str(build), '-C', 'Release', '--output-on-failure', env=test_env)
 run('cmake', '--build', str(build), '--target', 'bundle', '--parallel', '4')
+# Ensure Qt6 ARM64 plugins are present even if cross-hosted windeployqt skips them.
+qt_plugin_dirs = [p for p in build.glob('externals/qt/*/msvc2022_arm64/plugins') if p.is_dir()]
+if qt_plugin_dirs:
+    qt_plugin_root = qt_plugin_dirs[0]
+    bundle_plugins = build / 'bundle' / 'plugins'
+    for group in ('platforms', 'tls', 'styles', 'imageformats', 'iconengines', 'networkinformation', 'generic', 'multimedia'):
+        src_group = qt_plugin_root / group
+        if not src_group.is_dir():
+            continue
+        dst_group = bundle_plugins / group
+        for dll in src_group.glob('*.dll'):
+            name_lower = dll.name.lower()
+            if name_lower == 'ffmpegmediaplugin.dll':
+                continue
+            if group == 'platforms' and name_lower != 'qwindows.dll':
+                continue
+            if group == 'multimedia' and name_lower != 'windowsmediaplugin.dll':
+                continue
+            if (src_group / f'{dll.stem[:-1]}.dll').exists() and dll.stem.endswith('d'):
+                continue
+            dst_group.mkdir(parents=True, exist_ok=True)
+            dst_file = dst_group / dll.name
+            if not dst_file.exists():
+                shutil.copy2(dll, dst_file)
 # Qt's shared libraries use the Microsoft runtime even when the app is static.
 redist = Path(os.environ['VCToolsRedistDir']) / 'arm64'
 runtime_dirs = list(redist.glob('Microsoft.VC*.CRT'))
