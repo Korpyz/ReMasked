@@ -68,7 +68,7 @@ if (BUNDLE_TARGET_EXECUTE)
             message(STATUS "Executing windeployqt for executable ${executable_path}")
             execute_process(COMMAND "${windeployqt_executable}" "${executable_path}"
                 --qtpaths "${qtpaths_executable}"
-                --no-compiler-runtime --no-system-d3d-compiler --no-opengl-sw --no-translations
+                --no-compiler-runtime --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw --no-translations
                 --exclude-plugins ffmpegmediaplugin --no-ffmpeg
                 --plugindir "${executable_parent_dir}/plugins"
                 RESULT_VARIABLE windeployqt_result)
@@ -76,9 +76,11 @@ if (BUNDLE_TARGET_EXECUTE)
                 message(FATAL_ERROR "windeployqt failed: ${windeployqt_result}")
             endif()
 
-            # Use the Windows media backend. Clear any FFmpeg plugin left by
-            # an earlier deployment into this directory.
-            file(REMOVE "${executable_parent_dir}/plugins/multimedia/ffmpegmediaplugin.dll")
+            # Use the Windows media backend and Vulkan/OpenGL; drop FFmpeg/DXC leftovers.
+            file(REMOVE
+                "${executable_parent_dir}/plugins/multimedia/ffmpegmediaplugin.dll"
+                "${executable_parent_dir}/dxcompiler.dll"
+                "${executable_parent_dir}/dxil.dll")
         elseif (APPLE)
             get_filename_component(executable_name "${executable_path}" NAME_WE)
             find_program(macdeployqt_executable macdeployqt6 PATHS "${QT_HOST_PATH}/bin")
