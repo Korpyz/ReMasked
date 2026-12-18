@@ -69,6 +69,12 @@ if (ENABLE_SDL2)
     set_tests_properties(sdl_startup_tests PROPERTIES TIMEOUT 30)
 endif()
 
+# Bundle in-place on MSVC before Catch2 executes tests.exe during POST_BUILD.
+if (MSVC)
+    include(BundleTarget)
+    bundle_target_in_place(tests)
+endif()
+
 if(NOT ANDROID AND (CMAKE_SYSTEM_NAME STREQUAL CMAKE_HOST_SYSTEM_NAME))
     catch_discover_tests(tests)
 endif()
@@ -76,10 +82,4 @@ endif()
 
 if (CITRA_USE_PRECOMPILED_HEADERS)
     target_precompile_headers(tests PRIVATE precompiled_headers.h)
-endif()
-
-# Bundle in-place on MSVC so dependencies can be resolved by builds.
-if (MSVC)
-    include(BundleTarget)
-    bundle_target_in_place(tests)
 endif()

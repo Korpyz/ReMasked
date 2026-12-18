@@ -6,8 +6,8 @@ import shutil
 import subprocess
 
 
-def run(*args):
-    subprocess.run(args, check=True)
+def run(*args, env=None):
+    subprocess.run(args, check=True, env=env)
 
 
 if platform.machine().lower() not in ('arm64', 'aarch64'):
@@ -21,8 +21,15 @@ run('cmake', '-S', '.', '-B', str(build), '-G', 'Ninja',
     '-DENABLE_BUILTIN_KEYBLOB=OFF', '-DENABLE_QT=ON', '-DENABLE_VULKAN=ON',
     '-DENABLE_LIBRETRO=OFF', '-DENABLE_ROOM_STANDALONE=OFF',
     '-DENABLE_DISCORD_RPC=OFF', '-DENABLE_QT_UPDATE_CHECKER=OFF')
-run('cmake', '--build', str(build), '--parallel', '4')
-run('ctest', '--test-dir', str(build), '-C', 'Release', '--output-on-failure')
+test_env = os.environ.copy()
+qt_bins = [str(p.resolve()) for p in build.glob('externals/qt/*/msvc2022_arm64/bin') if p.is_dir()]
+qt_plugins = [str(p.resolve()) for p in build.glob('externals/qt/*/msvc2022_arm64/plugins') if p.is_dir()]
+if qt_bins:
+    test_env['PATH'] = os.pathsep.join(qt_bins + [test_env.get('PATH', '')])
+if qt_plugins:
+    test_env['QT_PLUGIN_PATH'] = os.pathsep.join(qt_plugins)
+run('cmake', '--build', str(build), '--parallel', '4', env=test_env)
+run('ctest', '--test-dir', str(build), '-C', 'Release', '--output-on-failure', env=test_env)
 run('cmake', '--build', str(build), '--target', 'bundle', '--parallel', '4')
 # Qt's shared libraries use the Microsoft runtime even when the app is static.
 redist = Path(os.environ['VCToolsRedistDir']) / 'arm64'
