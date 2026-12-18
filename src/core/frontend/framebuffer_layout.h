@@ -1,10 +1,11 @@
 // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
 #include "common/math_util.h"
+#include "common/resolution_scale.h"
 #include "common/settings.h"
 
 namespace Layout {
@@ -23,6 +24,11 @@ struct CardboardSettings {
     u32 bottom_screen_right_eye;
     s32 user_x_shift;
 };
+
+/// Whether the top screen is shown in 16:9, or in the shape the aspect ratio setting says, and what
+/// a game draws for it is drawn for that shape (Pica::PicaCore::WideScales, with Vulkan). The bottom
+/// screen keeps its shape.
+bool IsTopScreenWide();
 
 /// Describes the layout of the window framebuffer (size and top/bottom screen positions)
 struct FramebufferLayout {
@@ -46,7 +52,16 @@ struct FramebufferLayout {
      * Returns the ratio of pixel size of the top screen, compared to the native size of the 3DS
      * screen.
      */
-    u32 GetScalingRatio() const;
+    Common::ResolutionScale GetScalingRatio() const;
+
+    /**
+     * Check if the given x/y coordinates are within the touchpad specified by the framebuffer
+     * layout
+     * @param framebuffer_x Framebuffer x-coordinate to check
+     * @param framebuffer_y Framebuffer y-coordinate to check
+     * @return True if the coordinates are within the touchpad, otherwise false
+     */
+    bool IsWithinTouchscreen(unsigned framebuffer_x, unsigned framebuffer_y) const;
 
     static float GetAspectRatioValue(Settings::AspectRatio aspect_ratio);
 
@@ -96,9 +111,12 @@ FramebufferLayout PortraitOriginalLayout(u32 width, u32 height, bool is_swapped,
  * @param height Window framebuffer height in pixels
  * @param is_swapped if true, the bottom screen will be displayed (and the top won't be displayed)
  * @param upright if true, the screens will be rotated 90 degrees anti-clockwise
+ * @param is_second_display if true, this is for a second display, on which a fixed aspect ratio
+ * that is set is the top screen's alone: it is chosen for the shape of the main display
  * @return Newly created FramebufferLayout object with default screen regions initialized
  */
-FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool is_swapped, bool upright);
+FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool is_swapped, bool upright,
+                                    bool is_second_display = false);
 
 /**
  * Factory method for constructing a Frame with differently sized top and bottom windows

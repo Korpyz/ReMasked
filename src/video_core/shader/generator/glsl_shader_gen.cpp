@@ -1,6 +1,6 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <string_view>
 #include <fmt/format.h>
@@ -22,11 +22,12 @@ layout (binding = 0, std140) uniform vs_pica_data {
 #endif
     uint b;
     uvec4 i[4];
-    vec4 f[96];
+    vec4 f[97];
 } uniforms;
 )";
 
-constexpr std::string_view VSUniformBlockDef = R"(
+// clang-format off
+constexpr std::string_view VSUniformBlockHead = R"(
 #ifdef VULKAN
 layout (set = 0, binding = 1, std140) uniform vs_data {
 #else
@@ -34,10 +35,18 @@ layout (binding = 1, std140) uniform vs_data {
 #endif
     bool enable_clip1;
     bool flip_viewport;
-    float clip_scale_x;
-    float clip_scale_y;
+    float depth_scale;
+    float depth_offset;
     vec4 clip_coef;
-};
+)"
+#ifdef ENABLE_FREECAM
+R"(    mat4 freecam_matrix;
+    bool freecam_skip_2d;
+)"
+#endif
+;
+
+constexpr std::string_view VSUniformBlockTail = R"(};
 
 const vec2 EPSILON_Z = vec2(0.000001f, -1.00001f);
 
@@ -51,7 +60,62 @@ vec4 SanitizeVertex(vec4 vtx_pos) {
     }
     return vtx_pos;
 }
+)"
+#ifdef ENABLE_FREECAM
+R"(
+vec4 ApplyFreeCam(vec4 clip_pos) {
+    if (freecam_skip_2d && abs(clip_pos.w - 1.0) < 0.0001) {
+        return clip_pos;
+    }
+    return freecam_matrix * clip_pos;
+}
+)"
+#endif
+;
+
+constexpr std::string_view WideFunction = R"(
+// A top screen shown at another shape than the console's: the picture is drawn squeezed by as
+// much as showing it stretches it. A vertex without perspective (w of one) is what a game draws
+// flat, its HUD: that is squeezed about the middle of the screen.
+vec4 ApplyWide(vec4 clip_pos) {
+    if (abs(clip_pos.w - 1.0) < 0.0001) {
+        clip_pos.y *= wide.z;
+    } else {
+        clip_pos.xy *= wide.xy;
+    }
+    return clip_pos;
+}
 )";
+// clang-format on
+
+/// The block of VSUniformData and what goes by it. A shader that is not made for a top screen of
+/// another shape is as if there were none, and those kept from before stay good.
+static std::string VSUniformBlockDef(bool wide) {
+    std::string out{VSUniformBlockHead};
+    out += "    vec4 wide;\n    float clip_scale_x;\n    float clip_scale_y;\n";
+    out += VSUniformBlockTail;
+    if (wide) {
+        out += WideFunction;
+    }
+    return out;
+}
+
+/// The depth of the PICA with W-buffering at the vertex (ATTRIBUTE_W_DEPTH), from its position as
+/// the PICA has it. Every vertex stage gives it; a fragment shader takes it where the draw has
+/// W-buffering.
+constexpr std::string_view WDepthOutput =
+    "    w_depth = vtx_pos.z * depth_scale + depth_offset * vtx_pos.w;\n";
+
+static std::string PositionOutput(bool wide) {
+    std::string position = "vec4(vtx_pos.x * clip_scale_x, vtx_pos.y * clip_scale_y, -vtx_pos.z, vtx_pos.w)";
+#ifdef ENABLE_FREECAM
+    position = "ApplyFreeCam(" + position + ")";
+#endif
+    if (wide) {
+        position = "ApplyWide(" + position + ")";
+    }
+    return "    gl_Position = " + position + ";\n";
+}
 
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
                                                  bool separable_shader) {
@@ -71,17 +135,17 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     append_variable("float texcoord0_w", ATTRIBUTE_TEXCOORD0_W);
     append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
     append_variable("vec3 view", ATTRIBUTE_VIEW);
+    append_variable("float w_depth", ATTRIBUTE_W_DEPTH);
 
     if (is_output && separable_shader) {
         // gl_PerVertex redeclaration is required for separate shader object
         out += "out gl_PerVertex {\n";
-        // Apple Silicon GPU drivers optimize more aggressively, which can create
-        // too much variance and cause visual artifacting in games like Pokemon.
-#ifdef __APPLE__
+        // Invariant: the same vertices come to the very same position in every pipeline the
+        // shader is built into. Apple Silicon GPU drivers optimize more aggressively, which
+        // can create too much variance and cause visual artifacting in games like Pokemon; and
+        // the Vulkan renderer draws depth first with one pipeline and tests "equal" against it
+        // with another (RasterizerVulkan::DepthFirst), which holds only where the two agree.
         out += "    invariant vec4 gl_Position;\n";
-#else
-        out += "    vec4 gl_Position;\n";
-#endif
         if (use_clip_planes) {
             out += "    float gl_ClipDistance[2];\n";
         }
@@ -91,7 +155,7 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     return out;
 }
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader) {
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader, bool wide) {
     std::string out;
     if (separable_shader) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
@@ -110,7 +174,7 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
                     ATTRIBUTE_TEXCOORD2, ATTRIBUTE_TEXCOORD0_W, ATTRIBUTE_NORMQUAT, ATTRIBUTE_VIEW);
 
     out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
-    out += VSUniformBlockDef;
+    out += VSUniformBlockDef(wide);
 
     out += R"(
 void main() {
@@ -125,8 +189,9 @@ void main() {
     if (flip_viewport) {
         vtx_pos.y = -vtx_pos.y;
     }
-    gl_Position = vec4(vtx_pos.x * clip_scale_x, vtx_pos.y * clip_scale_y, -vtx_pos.z, vtx_pos.w);
 )";
+    out += WDepthOutput;
+    out += PositionOutput(wide);
     if (use_clip_planes) {
         out += R"(
         gl_ClipDistance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
@@ -163,8 +228,9 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
     }
 
+    const bool wide = config.state.wide_top_screen != 0;
     out += VSPicaUniformBlockDef;
-    out += VSUniformBlockDef;
+    out += VSUniformBlockDef(wide);
 
     std::array<bool, 16> used_regs{};
     const auto get_input_reg = [&used_regs](u32 reg) {
@@ -183,7 +249,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
 
     auto program_source =
         DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
-                         get_input_reg, get_output_reg, extra.sanitize_mul);
+                         get_input_reg, get_output_reg, extra.sanitize_mul,
+                         {config.state.bool_uniform_mask, config.state.bool_uniform_values});
 
     if (program_source.empty()) {
         return "";
@@ -247,7 +314,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         out += "    if (flip_viewport) {\n";
         out += "        vtx_pos.y = -vtx_pos.y;\n";
         out += "    }\n";
-        out += "    gl_Position = vec4(vtx_pos.x * clip_scale_x, vtx_pos.y * clip_scale_y, -vtx_pos.z, vtx_pos.w);\n";
+        out += WDepthOutput;
+        out += PositionOutput(wide);
         if (extra.use_clip_planes) {
             out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
             out += "    if (enable_clip1) {\n";
@@ -304,7 +372,7 @@ static std::string GetGSCommonSource(const PicaGSConfigState& state,
                                      const ExtraFixedGSConfig& extra) {
     std::string out =
         GetVertexInterfaceDeclaration(true, extra.use_clip_planes, extra.separable_shader);
-    out += VSUniformBlockDef;
+    out += VSUniformBlockDef(true);
 
     out += '\n';
     for (u32 i = 0; i < state.vs_output_attributes_count; ++i) {
@@ -349,7 +417,8 @@ struct Vertex {
     out += "    if (flip_viewport) {\n";
     out += "        vtx_pos.y = -vtx_pos.y;\n";
     out += "    }\n";
-    out += "    gl_Position = vec4(vtx_pos.x * clip_scale_x, vtx_pos.y * clip_scale_y, -vtx_pos.z, vtx_pos.w);\n";
+    out += WDepthOutput;
+    out += PositionOutput(true);
     if (extra.use_clip_planes) {
         out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
         out += "    if (enable_clip1) {\n";

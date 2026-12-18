@@ -530,7 +530,12 @@ object NativeLibrary {
 
                 CoreError.ErrorLoaderErrorPatches -> {
                     title = getString(R.string.loader_error_applying_patches)
-                    message = getString(R.string.loader_error_applying_patches_description)
+                    val highRefresh = BuildConfig.DEKUI_PRESENTATION && runCatching {
+                        org.citra.citra_emu.utils.DekuiPresentationStore(emulationActivity).read()
+                            .optBoolean(org.citra.citra_emu.utils.ReMaskedHighRefresh.setting)
+                    }.getOrDefault(false)
+                    message = getString(if (highRefresh) R.string.loader_error_high_refresh else
+                        R.string.loader_error_applying_patches_description)
                 }
 
                 CoreError.ErrorLoaderErrorPatchesInvalidTitle -> {
@@ -885,6 +890,10 @@ object NativeLibrary {
     @Keep
     @JvmStatic
     external fun setDekuiEuropeanPreview(enabled: Boolean)
+
+    @Keep
+    @JvmStatic
+    external fun requestHighRefresh(enabled: Boolean)
 
     @Keep
     @JvmStatic

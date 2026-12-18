@@ -1,6 +1,6 @@
 // Copyright 2023 Citra Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -24,9 +24,12 @@ public:
 
     template <typename T>
     void LoadAttribute(PAddr source_addr, u32 attrib, AttributeBuffer& out) const {
-        const T* data = reinterpret_cast<const T*>(memory.GetPhysicalPointer(source_addr));
+        const T* data = reinterpret_cast<const T*>(memory.GpuRead(
+            source_addr, static_cast<u32>(sizeof(T)) * vertex_attribute_elements[attrib]));
         for (u32 comp = 0; comp < vertex_attribute_elements[attrib]; ++comp) {
-            out[attrib][comp] = f24::FromFloat32(data[comp]);
+            // Memory the game has not mapped (an array set up from stale state) reads as zero,
+            // not through a null pointer
+            out[attrib][comp] = f24::FromFloat32(data != nullptr ? data[comp] : T{});
         }
     }
 

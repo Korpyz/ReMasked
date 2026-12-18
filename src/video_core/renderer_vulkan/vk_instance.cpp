@@ -1,7 +1,8 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
+#include <chrono>
 #include <span>
 #include <cstdlib>
 #include <string_view>
@@ -9,13 +10,21 @@
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
+#include "common/diagnostics.h"
 #include "common/settings.h"
+#include "common/trace_markers.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/custom_textures/custom_format.h"
+#include "video_core/renderer_vulkan/vk_image_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
+
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+#include <cstdlib>
+#include <sys/system_properties.h>
+#endif
 
 namespace Vulkan {
 
@@ -169,6 +178,7 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
 }
 
 Instance::~Instance() {
+    delete image_memory;
     vmaDestroyAllocator(allocator);
 }
 
@@ -252,11 +262,9 @@ FormatTraits Instance::DetermineTraits(VideoCore::PixelFormat pixel_format, vk::
                           ? vk::ImageUsageFlagBits::eDepthStencilAttachment
                           : vk::ImageUsageFlagBits::eColorAttachment;
     }
-    // Storage flag is only needed for shadow rendering with RGBA8 texture.
-    // Keeping it disables can boost performance on mobile drivers.
-    if (supports_storage && pixel_format == VideoCore::PixelFormat::RGBA8) {
-        best_usage |= vk::ImageUsageFlagBits::eStorage;
-    }
+    // Storage usage is not among them: only a shadow map and the output of a conversion done
+    // in a compute shader need it, and an image with it gets no framebuffer compression on
+    // some GPUs. Surfaces add it when they need it, see Surface::MakeStorageCapable.
 
     return FormatTraits{
         .transfer_support = supports_transfer,
@@ -311,6 +319,27 @@ void Instance::CreateFormatTable() {
         const u32 index = static_cast<u32>(pixel_format);
         format_table[index] = traits;
     }
+
+    // ETC1 is a part of ETC2: an image of the guest's blocks, sampled as they are, copied, and
+    // the source of a blit that decodes them into one of pixels (a cube's face)
+    const vk::Format etc_format = vk::Format::eEtc2R8G8B8UnormBlock;
+    const vk::FormatFeatureFlags etc_features =
+        vk::FormatFeatureFlagBits::eSampledImage |
+        vk::FormatFeatureFlagBits::eSampledImageFilterLinear | vk::FormatFeatureFlagBits::eBlitSrc |
+        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst;
+    if (features.textureCompressionETC2 &&
+        (physical_device.getFormatProperties(etc_format).optimalTilingFeatures & etc_features) ==
+            etc_features) {
+        etc_block_traits = FormatTraits{
+            .transfer_support = true,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
+                     vk::ImageUsageFlagBits::eTransferSrc,
+            .aspect = vk::ImageAspectFlagBits::eColor,
+            .native = etc_format,
+        };
+    }
+    LOG_INFO(Render_Vulkan, "ETC1 textures {}",
+             GetEtcBlockTraits() ? "can be kept in their blocks" : "are decoded (no ETC2)");
 }
 
 void Instance::CreateCustomFormatTable() {
@@ -402,19 +431,42 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR,
         vk::PhysicalDeviceCustomBorderColorFeaturesEXT, vk::PhysicalDeviceIndexTypeUint8FeaturesEXT,
+        vk::PhysicalDeviceRobustness2FeaturesEXT,
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
     const vk::StructureChain properties_chain =
         physical_device
             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
                             vk::PhysicalDevicePortabilitySubsetPropertiesKHR,
-                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
+                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT,
+                            vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
     const vk::PhysicalDeviceDriverProperties driver =
         properties_chain.get<vk::PhysicalDeviceDriverProperties>();
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    driver_info = driver.driverInfo.data();
+    {
+        const std::string_view info{driver.driverInfo.data()};
+        constexpr std::string_view marker = " azahar-v";
+        const std::size_t at = info.find(marker);
+        own_driver_version = 0;
+        if (driver_id == vk::DriverIdKHR::eMesaTurnip && at != std::string_view::npos) {
+            for (const char digit : info.substr(at + marker.size())) {
+                if (digit < '0' || digit > '9' || own_driver_version > 9999) {
+                    break;
+                }
+                own_driver_version = own_driver_version * 10 + static_cast<u32>(digit - '0');
+            }
+        }
+        // (What that driver says after its version, from v47 on)
+        own_pixel_reads_by_primitive =
+            own_driver_version != 0 &&
+            info.find(" feedback-by-primitive") != std::string_view::npos;
+    }
 
     features = feature_chain.get().features;
     if (available_extensions.empty()) {
@@ -422,7 +474,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 13> enabled_extensions;
+    boost::container::static_vector<const char*, 25> enabled_extensions;
     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
                                    std::string_view reason = "") -> bool {
         const auto result =
@@ -449,10 +501,36 @@ bool Instance::CreateDevice() {
     const bool is_qualcomm = driver_id == vk::DriverIdKHR::eQualcommProprietary;
     const bool is_turnip = driver_id == vk::DriverIdKHR::eMesaTurnip;
 
+    // Profiling builds: the property debug.azahar.vk_without names what the driver offers and
+    // is to be left unused, to find which of the paths that differ between two drivers a
+    // rendering fault follows. Sum of: 1 extended dynamic state, 2 custom border colours,
+    // 4 shader stencil export, 8 host memory import, 16 commands are flushed after each larger
+    // render pass (as with the Qualcomm and ARM drivers). Read when the device is created.
+    // With 31 a Turnip driver is used like Qualcomm's own.
+    u32 without = 0;
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    {
+        if (const auto value = Common::Diagnostics::Property("debug.azahar.vk_without")) {
+            without = static_cast<u32>(std::strtoul(value->c_str(), nullptr, 0));
+        }
+        if (without != 0) {
+            LOG_WARNING(Render_Vulkan, "debug.azahar.vk_without = {}", without);
+        }
+    }
+#endif
+    const std::string_view left_out = "debug.azahar.vk_without says so";
+    vk_without = without;
+
     add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     image_format_list = add_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
-    shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
-    external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    separate_stencil_usage = add_extension(VK_EXT_SEPARATE_STENCIL_USAGE_EXTENSION_NAME);
+    display_timing = add_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    create_renderpass2 = add_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+    depth_stencil_resolve = add_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+    shader_stencil_export =
+        add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, (without & 4) != 0, left_out);
+    external_memory_host =
+        add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, (without & 8) != 0, left_out);
     tooling_info = add_extension(VK_EXT_TOOLING_INFO_EXTENSION_NAME, is_moltenvk,
                                  "function pointer is not exposed by MoltenVK");
     const bool has_timeline_semaphores =
@@ -460,14 +538,19 @@ bool Instance::CreateDevice() {
                       "it is broken on Qualcomm drivers");
     const bool has_portability_subset = add_extension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
     const bool has_extended_dynamic_state =
-        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, is_arm || is_qualcomm,
-                      "it is broken on Qualcomm and ARM drivers");
+        (without & 1) != 0
+            ? add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, true, left_out)
+            : add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, is_arm || is_qualcomm,
+                            "it is broken on Qualcomm and ARM drivers");
     const bool has_custom_border_color =
-        add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, is_qualcomm,
-                      "it is broken on most Qualcomm driver versions");
+        (without & 2) != 0
+            ? add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, true, left_out)
+            : add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, is_qualcomm,
+                            "it is broken on most Qualcomm driver versions");
     const bool has_index_type_uint8 =
         add_extension(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, is_moltenvk,
                       "uint8 index conversion causes memory leaks in MoltenVK");
+    const bool has_robustness2 = add_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     const bool has_fragment_shader_interlock =
         add_extension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, is_nvidia,
                       "it is broken on Nvidia drivers");
@@ -477,6 +560,30 @@ bool Instance::CreateDevice() {
     const bool has_fragment_shader_barycentric =
         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
                       "the PerVertexKHR attribute is not supported by MoltenVK");
+    // Pipelines put together from parts the driver builds and keeps one by one: a vertex
+    // shader is then compiled once, not again for every fragment shader it is drawn with.
+    // Only where putting the parts together takes no compiling, and so far only tried with
+    // Turnip.
+    const bool has_graphics_pipeline_library =
+        is_turnip &&
+        feature_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>()
+            .graphicsPipelineLibrary &&
+        properties_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>()
+            .graphicsPipelineLibraryFastLinking &&
+        add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    // A pipeline whose fragments shade more than a pixel each: for the stand-in fragment
+    // shader, which is drawn with for a few frames and costs several times what the shader it
+    // stands in for does (Vulkan::StandIn). So far only tried with Turnip.
+    const bool has_fragment_shading_rate =
+        is_turnip &&
+        feature_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+            .pipelineFragmentShadingRate &&
+        add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // For the timing log of pipeline builds: what the driver spent on each shader stage
+    pipeline_creation_feedback = add_extension(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+#endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -502,18 +609,16 @@ bool Instance::CreateDevice() {
     }
 #endif
 
-    // Diagnostic opt-in: preserve the default queue arrangement until measured
-    // on the target device. Same family means no image ownership transfers.
-    const char* separate_queue_env=std::getenv("DEKUI_SEPARATE_PRESENT_QUEUE");
-    const bool separate_queue_requested=separate_queue_env &&
-        std::string_view{separate_queue_env}=="1";
-    const bool separate_present_queue=separate_queue_requested &&
-        family_properties[queue_family_index].queueCount>=2;
-    static constexpr std::array<f32, 2> queue_priorities = {1.0f,1.0f};
+    // A second queue, where there is one, to hand images to the display on: that can block
+    // for as long as a frame takes to render, and nothing may be submitted to a queue meanwhile
+    static constexpr std::array<f32, 2> queue_priorities = {1.0f, 1.0f};
+    const u32 queue_count = std::min<u32>(family_properties[queue_family_index].queueCount,
+                                          static_cast<u32>(queue_priorities.size()));
+    separate_present_queue = queue_count > 1;
 
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = separate_present_queue ? 2u : 1u,
+        .queueCount = queue_count,
         .pQueuePriorities = queue_priorities.data(),
     };
 
@@ -528,10 +633,18 @@ bool Instance::CreateDevice() {
             .features{
                 .robustBufferAccess = features.robustBufferAccess,
                 .geometryShader = features.geometryShader,
+                .sampleRateShading = features.sampleRateShading,
                 .logicOp = features.logicOp,
                 .samplerAnisotropy = features.samplerAnisotropy,
                 .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
+                .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
                 .shaderClipDistance = features.shaderClipDistance,
+                // ETC1 textures kept in their blocks (Instance::GetEtcBlockTraits)
+                .textureCompressionETC2 = features.textureCompressionETC2,
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                // Measuring: how often the pixels of a render pass are shaded (GpuPassMeter)
+                .pipelineStatisticsQuery = features.pipelineStatisticsQuery,
+#endif
             },
         },
         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{},
@@ -539,9 +652,12 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT{},
         vk::PhysicalDeviceCustomBorderColorFeaturesEXT{},
         vk::PhysicalDeviceIndexTypeUint8FeaturesEXT{},
+        vk::PhysicalDeviceRobustness2FeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT{},
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{},
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{},
     };
 
 #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
@@ -577,6 +693,12 @@ bool Instance::CreateDevice() {
         FEAT_SET(vk::PhysicalDeviceIndexTypeUint8FeaturesEXT, indexTypeUint8, index_type_uint8)
     } else {
         device_chain.unlink<vk::PhysicalDeviceIndexTypeUint8FeaturesEXT>();
+    }
+
+    if (has_robustness2) {
+        FEAT_SET(vk::PhysicalDeviceRobustness2FeaturesEXT, nullDescriptor, null_descriptor)
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceRobustness2FeaturesEXT>();
     }
 
     if (has_fragment_shader_interlock) {
@@ -621,6 +743,32 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
     }
 
+    if (has_graphics_pipeline_library) {
+        FEAT_SET(vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT, graphicsPipelineLibrary,
+                 graphics_pipeline_library)
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    }
+
+    max_shading_rate_log2 = 0;
+    if (has_fragment_shading_rate) {
+        device_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+            .pipelineFragmentShadingRate = true;
+        // The squares of two and of four pixels a side, as far as the GPU has them
+        bool two = false;
+        bool four = false;
+        for (const auto& rate : physical_device.getFragmentShadingRatesKHR()) {
+            if (!(rate.sampleCounts & vk::SampleCountFlagBits::e1)) {
+                continue;
+            }
+            two |= rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2;
+            four |= rate.fragmentSize.width == 4 && rate.fragmentSize.height == 4;
+        }
+        max_shading_rate_log2 = two ? (four ? 2 : 1) : 0;
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+    }
+
 #undef PROP_GET
 #undef FEAT_SET
 
@@ -653,19 +801,39 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, separate_present_queue ? 1 : 0);
-    LOG_INFO(Render_Vulkan,"Separate presentation queue: requested={} active={} family_queue_count={}",
-             separate_queue_requested,separate_present_queue,
-             family_properties[queue_family_index].queueCount);
 
     CreateAllocator();
     return true;
 #endif
 }
 
+namespace {
+
+/// The driver's vkAllocateMemory for the allocator, with the long ones in the log: the kernel
+/// hands memory over at a few hundred megabytes a second, on the thread that asks
+VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
+                                                   const VkMemoryAllocateInfo* info,
+                                                   const VkAllocationCallbacks* callbacks,
+                                                   VkDeviceMemory* memory) {
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult result =
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (ms >= 5.0) {
+        LOG_INFO(Render_Vulkan, "Memory: {:.1f} MiB from the driver for the allocator in {:.1f} ms",
+                 static_cast<double>(info->allocationSize) / (1024.0 * 1024.0), ms);
+    }
+    return result;
+}
+
+} // Anonymous namespace
+
 void Instance::CreateAllocator() {
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+        .vkAllocateMemory = TimedAllocateMemory,
     };
 
     const VmaAllocatorCreateInfo allocator_info = {
@@ -680,12 +848,11 @@ void Instance::CreateAllocator() {
     if (result != VK_SUCCESS) {
         UNREACHABLE_MSG("Failed to initialize VMA with error {}", result);
     }
+
+    image_memory = new ImageMemory(*this);
 }
 
 void Instance::CollectToolingInfo() {
-    if (!tooling_info) {
-        return;
-    }
     const vk::StructureChain property_chain =
         physical_device
             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties>();
@@ -694,6 +861,7 @@ void Instance::CollectToolingInfo() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    driver_info = driver.driverInfo.data();
 
     const std::string model_name{GetModelName()};
     const std::string driver_version = GetDriverVersionName();
@@ -704,6 +872,14 @@ void Instance::CollectToolingInfo() {
     LOG_INFO(Render_Vulkan, "VK_DRIVER: {}", driver_name);
     LOG_INFO(Render_Vulkan, "VK_DEVICE: {}", model_name);
     LOG_INFO(Render_Vulkan, "VK_VERSION: {}", api_version);
+    // What the driver says of its own build, which is what tells two logs apart that come from
+    // the same device with different drivers
+    LOG_INFO(Render_Vulkan, "VK_DRIVER_INFO: {}", driver.driverInfo.data());
+    if (!tooling_info) {
+        // The driver, its version and the device are in the log with every driver; the tools
+        // can only be asked for where the driver has the extension (Qualcomm's has not)
+        return;
+    }
     const auto tools = physical_device.getToolPropertiesEXT();
     for (const vk::PhysicalDeviceToolProperties& tool : tools) {
         const std::string_view name = tool.name;

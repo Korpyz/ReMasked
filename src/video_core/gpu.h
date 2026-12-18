@@ -1,14 +1,19 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <boost/serialization/access.hpp>
 
+#include "core/hle/result.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "core/memory/gpu_wait_reason.h"
+#include "video_core/heuristics/pacing_policy.h"
 
 namespace Service::GSP {
 struct Command;
@@ -36,8 +41,11 @@ namespace VideoCore {
 constexpr u64 FRAME_TICKS = 4481136ull;
 
 class GraphicsDebugger;
+class FrameLiveness;
 class RendererBase;
 class RightEyeDisabler;
+class WorkRules;
+struct DrawPixelCopy;
 
 /**
  * The GPU class is the high level interface to the video_core for core services.
@@ -61,7 +69,62 @@ public:
     void ClearAll(bool flush);
 
     /// Executes the provided GSP command.
-    void Execute(const Service::GSP::Command& command);
+    Result Execute(const Service::GSP::Command& command);
+
+    /**
+     * Has the command executed: on the thread that decodes commands if there is one (lists,
+     * fills and transfers; the game goes on meanwhile and the result is success), at once
+     * otherwise. The interrupt that tells the game a command is done is raised on the
+     * emulation thread, when the command is done: see DeliverInterrupts. Emulation thread.
+     */
+    Result Submit(const Service::GSP::Command& command);
+
+    /// What the emulation thread waits for the decoding thread for, see WaitIdle
+    using WaitReason = Memory::GpuWaitReason;
+
+    /// Zero-size compile-time proof that the GPU decoder thread is idle (Plan E3).
+    /// Only GPU::WaitIdle() can construct one; emulation-thread GPU-state entry points take it
+    /// by value so forgetting a WaitIdle becomes a compile error with zero runtime cost.
+    class IdleToken {
+    private:
+        friend class GPU;
+        IdleToken() = default;
+    };
+
+    /// Reason for resetting learned heuristic state across all GPU/PICA/renderer policies (A-2).
+    enum class ResetReason : u8 {
+        ClearAll,
+        StateLoad,
+        TitleSwitch,
+        RendererReset,
+    };
+
+    /// Returns when nothing that was handed to Submit is left to do. Everything the
+    /// emulation thread does with the emulated GPU's state goes through this first, so that
+    /// only one thread at a time is at it. Does nothing on the decoding thread itself.
+    IdleToken WaitIdle(WaitReason reason = WaitReason::Other);
+
+    /// Central coordinator that resets learned heuristic state uniformly across PICA,
+    /// WorkRules, RenderPace, and the Vulkan rasterizer (Phase 2 A-2).
+    void ResetHeuristics(ResetReason reason, IdleToken idle);
+
+    /// Raises the interrupts of the commands that are done since this was last called.
+    /// Emulation thread only.
+    void DeliverInterrupts();
+
+    /// Whether commands handed to Submit are still on their way
+    [[nodiscard]] bool HasPendingWork() const;
+
+    /// Counts an access for the decoder's line in the log that did not have to wait
+    void NoteAccess(WaitReason reason);
+
+    /// The game is about to read or write memory a surface covers, the decoder waited for:
+    /// what was put off of the GPU's work there is carried out first (WorkRules::GameAccess)
+    void NoteGameAccess(PAddr addr, u32 size, bool write);
+
+    /// Whether the game is told a command is done when it hands it over (design B): then no
+    /// thread of the game waits for the decoder, and emulated time may run on while it works
+    [[nodiscard]] bool CompletesEarly() const;
 
     /// Updates GPU display framebuffer configuration using the specified parameters.
     void SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info);
@@ -91,7 +154,32 @@ public:
         return *right_eye_disabler;
     }
 
+    s64 VBlankTicks() const {
+        return vblank_ticks;
+    }
+
+    void EnableDoubleRefresh() {
+        vblank_ticks = FRAME_TICKS / 2;
+    }
+
+    FrameLiveness& GetFrameLiveness() {
+        return *frame_liveness;
+    }
+
     void ApplyPerProgramSettings(u64 program_ID);
+
+    /// Reports a transfer as done whose completion is being held for the VBlank (see
+    /// MemoryTransfer). The hold is no part of a save state, so this is called before one is
+    /// made: the game in it would wait for good otherwise.
+    void FinishHeldTransfer();
+    void FinishHeldTransfer(IdleToken idle);
+
+#ifdef ENABLE_FREECAM
+    /// Sets the free camera transform, a transform matrix applied to the position
+    /// of every vertex.
+    /// skip_2d leaves vertices with w == ~1 (most 2D elements) untouched.
+    void SetFreeCam(const std::array<f32, 16>& matrix, bool skip_2d);
+#endif
 
     /// Recreates the renderer (for GL context reset in libretro)
     void RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window);
@@ -99,7 +187,34 @@ public:
     /// Releases the renderer (for GL context destroy in libretro)
     void ReleaseRenderer();
 
+    /// Detaches GSP interrupt callbacks, unschedules VBlank timing, and clears transient decoder
+    /// queue state before reusing GPU (Vulkan + shader/pipeline cache) across a save-state load.
+    void PrepareForStateLoad();
+
+    /// Re-registers GPU::VBlankCallback after Core::Timing has been reset and re-enables GPU
+    /// reference tracking in MemorySystem.
+    void RebindTiming();
+
 private:
+    s64 vblank_ticks = FRAME_TICKS;
+    void DecoderLoop();
+    void StopDecoder();
+    void ReportDecoderWaits();
+    /// Whether commands go to the decoder's thread now: not while a movie is recorded or
+    /// played back
+    [[nodiscard]] bool UsesDecoder() const;
+    /// Waits for the image of the VBlank before to have been composed
+    void WaitForPresent();
+    /// The buffer of the top screen a transfer or copy fills, or 0: for the pacing rule
+    PAddr PaceTargetOf(const Service::GSP::Command& command);
+    /// Where a transfer or copy command reads from the emulated memory and how far, as far as
+    /// the command says (not for a copy by way of the transfer command, whose size is what the
+    /// registers hold when it is carried out)
+    std::optional<std::pair<PAddr, u32>> SourceOf(const Service::GSP::Command& command);
+    /// And where a fill, a transfer or a copy writes (a fill has two places)
+    std::optional<std::array<std::pair<PAddr, u32>, 2>> TargetsOf(
+        const Service::GSP::Command& command);
+
     void SubmitCmdList(u32 index);
 
     // Interrupt index must be 0 or 1 to signal the relative PSC interrupt.
@@ -107,20 +222,46 @@ private:
 
     void MemoryTransfer();
 
+    /// For a rule that put a draw off which only copies pixels: the copy is made now, as a
+    /// copy of rows of that memory the game could have asked for itself
+    void CarryOutPixelCopy(const DrawPixelCopy& copy);
+
     void VBlankCallback(uintptr_t user_data, s64 cycles_late);
+
+    /// The time after which a completion (of a command list, a transfer, a fill) is reported
+    /// to the game, given what the model of the console's GPU makes it: while the host has
+    /// room (RendererBase::ModelledGpuCostsFrames says no), one that would land after the
+    /// next VBlank lands just before it, so that the model alone never costs the game a
+    /// VBlank the host could have met.
+    u64 PaceCompletion(Service::GSP::InterruptId id, u64 delay);
 
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version);
 
     std::unique_ptr<RightEyeDisabler> right_eye_disabler;
+    /// The rules that find work that need not be done; the one of them that follows results
+    /// to the screen, which is also told of what is displayed and of what the game reads
+    std::unique_ptr<WorkRules> work_rules;
+    FrameLiveness* frame_liveness{};
+    /// The check the rules ask for now and then (VideoCore::RuleVerify), see gpu.cpp
+    class TargetCheck;
+    std::unique_ptr<TargetCheck> rule_verify;
+
+    /// Pacing of a game whose render loop does not wait for the display (heuristics/pacing_policy.h).
+    /// Not part of a save state: it settles again within a few frames, and what is held is let
+    /// go before a state is made.
+    PacingPolicy render_pace;
 
 private:
+    friend class FrameLiveness;
     friend class RightEyeDisabler;
     struct Impl;
     std::unique_ptr<Impl> impl;
 
-    PAddr VirtualToPhysicalAddress(VAddr addr);
+    /// Translates the address of a GPU buffer as the GSP module does, or returns std::nullopt when
+    /// the buffer is not in GPU visible memory.
+    std::optional<PAddr> VirtualToPhysicalAddress(VAddr addr, u32 size);
 };
 
 } // namespace VideoCore

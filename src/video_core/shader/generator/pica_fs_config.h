@@ -1,9 +1,10 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <optional>
 #include "common/hash.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/shader/generator/profile.h"
@@ -50,12 +51,29 @@ struct BlendConfig {
         eq = static_cast<Pica::FramebufferRegs::BlendEquation>(UINT32_MAX);
     }
 
-    bool RequiresMinMaxEmulation() {
+    bool RequiresMinMaxEmulation() const {
         return eq == Pica::FramebufferRegs::BlendEquation::Min ||
                eq == Pica::FramebufferRegs::BlendEquation::Max;
     }
+
+    bool UsesNoOpFactors() const {
+        return src_factor == Pica::FramebufferRegs::BlendFactor::One &&
+               dst_factor == Pica::FramebufferRegs::BlendFactor::One;
+    }
 };
 static_assert(std::has_unique_object_representations_v<BlendConfig>);
+
+/// Viewport depth bounds that reproduce the PICA depth mapping of a Z-buffered draw.
+struct ViewportDepthRange {
+    float min_depth;
+    float max_depth;
+};
+
+/// PICA maps depth as z/w * scale + offset. With Z-buffering that is linear in the rasterized
+/// depth, so the viewport transform can do it whenever both ends land in [0, 1]. Fragment
+/// shaders then leave depth alone, which keeps early depth testing. W-buffering and other ranges
+/// return nullopt and keep the per-fragment depth write.
+std::optional<ViewportDepthRange> GetViewportDepthRange(const Pica::RasterizerRegs& regs);
 
 struct FramebufferConfig {
     explicit FramebufferConfig(const Pica::RegsInternal& regs);
@@ -68,6 +86,13 @@ struct FramebufferConfig {
         BitField<6, 4, Pica::FramebufferRegs::LogicOp> logic_op;
         BitField<10, 1, u32> shadow_rendering;
         BitField<11, 1, u32> alphablend_enable;
+        /// The renderer maps depth through the viewport (see GetViewportDepthRange), so the
+        /// shader must not write depth itself. Set by renderers that support it.
+        BitField<12, 1, u32> depth_from_viewport;
+        /// Nothing reads the colour the shader would compute: no colour is written and the
+        /// alpha test passes whatever it is. The shader then only places the fragment
+        /// (scissor) and gives it its depth. See FSConfig::KeepDepthOnly.
+        BitField<13, 1, u32> color_unused;
     };
     BlendConfig requested_rgb_blend{};
     BlendConfig requested_alpha_blend{};
@@ -89,6 +114,7 @@ struct FramebufferConfig {
             // fields
             FIELD_HASH(alpha_test_func), FIELD_HASH(scissor_test_mode), FIELD_HASH(depthmap_enable),
             FIELD_HASH(logic_op), FIELD_HASH(shadow_rendering), FIELD_HASH(alphablend_enable),
+            FIELD_HASH(depth_from_viewport), FIELD_HASH(color_unused),
             FIELD_HASH(requested_rgb_blend), FIELD_HASH(requested_alpha_blend),
             FIELD_HASH(requested_logic_op),
 
@@ -163,6 +189,26 @@ struct TextureConfig {
         BitField<12, 3, Pica::TexturingRegs::FogMode> fog_mode;
         BitField<15, 1, u32> fog_flip;
         BitField<16, 1, u32> shadow_texture_orthographic;
+        /// A bit for each texture unit whose texture has one level only. Such a texture is
+        /// sampled at that level, with no level of detail to work out for every fragment.
+        BitField<17, 3, u32> single_level;
+        /// The GPU picks the level of detail of the other textures itself. Set when rendering
+        /// above the console's resolution: derivatives are then taken per host pixel, which
+        /// already puts the level log2(scale) below the console's, so that reproducing the
+        /// console's formula for it by hand buys nothing, and that takes a round of derivative
+        /// operations on the GPU's texture unit for every sample.
+        BitField<20, 1, u32> hardware_lod;
+        /// A bit for each texture unit whose texture has its rows from the top: an ETC1 texture
+        /// the Vulkan renderer keeps in its blocks (VideoCore::SurfaceBase::keeps_etc_blocks).
+        /// Set by the renderer from the surface it binds, not from the registers; the shader
+        /// turns t over for those units only.
+        BitField<21, 3, u32> rows_from_top;
+        /// A bit for each texture unit whose texture is the colour buffer the draw goes into,
+        /// taken at the very pixel each fragment is written to (a filter over the picture done
+        /// in place). Set by the Vulkan renderer for draws it has told so of
+        /// (VideoCore::RasterizerInterface::NoteDrawReadsOwnPixel): the shader reads the pixel
+        /// from the framebuffer for those units and samples no texture.
+        BitField<24, 3, u32> own_pixel;
     };
     std::array<TextureBorder, 3> texture_border_color{};
     std::array<TevStageConfigRaw, 6> tev_stages{};
@@ -192,21 +238,22 @@ struct TextureConfig {
         constexpr u64 STRUCT_VERSION = 0;
 
         using T = TextureConfig;
-        return Common::HashCombine(STRUCT_VERSION,
+        return Common::HashCombine(
+            STRUCT_VERSION,
 
-                                   // layout
-                                   LAYOUT_HASH,
+            // layout
+            LAYOUT_HASH,
 
-                                   // fields
-                                   FIELD_HASH(texture0_type), FIELD_HASH(texture2_use_coord1),
-                                   FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode),
-                                   FIELD_HASH(fog_flip), FIELD_HASH(shadow_texture_orthographic),
-                                   FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages),
-                                   FIELD_HASH(requested_wrap),
+            // fields
+            FIELD_HASH(texture0_type), FIELD_HASH(texture2_use_coord1),
+            FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode), FIELD_HASH(fog_flip),
+            FIELD_HASH(shadow_texture_orthographic), FIELD_HASH(single_level),
+            FIELD_HASH(hardware_lod), FIELD_HASH(rows_from_top), FIELD_HASH(own_pixel),
+            FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages), FIELD_HASH(requested_wrap),
 
-                                   // nested layout
-                                   TextureBorder::StructHash(), TevStageConfigRaw::StructHash(),
-                                   TextureWrap::StructHash());
+            // nested layout
+            TextureBorder::StructHash(), TevStageConfigRaw::StructHash(),
+            TextureWrap::StructHash());
     }
 };
 static_assert(std::has_unique_object_representations_v<TextureConfig>);
@@ -221,9 +268,20 @@ union Light {
     BitField<7, 1, u16> geometric_factor_0;
     BitField<8, 1, u16> geometric_factor_1;
     BitField<9, 1, u16> shadow_enable;
+    // Which of the light's colours are zero. A term that is multiplied by such a colour is
+    // left out of the shader, with the table lookups that only feed it: games give every
+    // material the lights of the scene and leave the terms it does not have black (the
+    // registers hold material times light), and a lookup is the costly part of a light.
+    BitField<10, 1, u16> specular_0_zero;
+    BitField<11, 1, u16> specular_1_zero;
+    BitField<12, 1, u16> diffuse_zero;
+    BitField<13, 1, u16> ambient_zero;
+    // The light's spot table holds 1 in every entry with no slope: its attenuation is the
+    // table's scale, no lookup (LightConfig::FoldFlatTables)
+    BitField<14, 1, u16> spot_one;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        constexpr u64 STRUCT_VERSION = 5;
 
         using T = Light;
         return Common::HashCombine(STRUCT_VERSION,
@@ -235,17 +293,27 @@ union Light {
                                    FIELD_HASH(num), FIELD_HASH(directional),
                                    FIELD_HASH(two_sided_diffuse), FIELD_HASH(dist_atten_enable),
                                    FIELD_HASH(spot_atten_enable), FIELD_HASH(geometric_factor_0),
-                                   FIELD_HASH(geometric_factor_1), FIELD_HASH(shadow_enable));
+                                   FIELD_HASH(geometric_factor_1), FIELD_HASH(shadow_enable),
+                                   FIELD_HASH(specular_0_zero), FIELD_HASH(specular_1_zero),
+                                   FIELD_HASH(diffuse_zero), FIELD_HASH(ambient_zero),
+                                   FIELD_HASH(spot_one));
     }
 };
 static_assert(std::has_unique_object_representations_v<Light>);
 
 struct LutConfig {
+    /// A table whose entries all hold one value with no slope gives that value for any input:
+    /// 0 or 1 are put in the shader in place of the lookup
+    static constexpr u32 FlatNone = 0;
+    static constexpr u32 FlatZero = 1;
+    static constexpr u32 FlatOne = 2;
+
     union {
         u32 raw;
         BitField<0, 1, u32> enable;
         BitField<1, 1, u32> abs_input;
         BitField<2, 3, Pica::LightingRegs::LightingLutInput> type;
+        BitField<5, 2, u32> flat;
     };
 
     // Needed for std::has_unique_object_representations_v
@@ -258,7 +326,7 @@ struct LutConfig {
     }
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = LutConfig;
         return Common::HashCombine(STRUCT_VERSION,
@@ -268,13 +336,20 @@ struct LutConfig {
 
                                    // fields
                                    FIELD_HASH(enable), FIELD_HASH(abs_input), FIELD_HASH(type),
-                                   FIELD_HASH(scale_bits));
+                                   FIELD_HASH(flat), FIELD_HASH(scale_bits));
     }
 };
 static_assert(std::has_unique_object_representations_v<LutConfig>);
 
 struct LightConfig {
     explicit LightConfig(const Pica::LightingRegs& regs);
+
+    /// Puts in what the tables that hold one value in every entry, with no slope, give: `zero`
+    /// and `one` have a bit for each of the 24 tables (Pica::LightingRegs::LightingSampler)
+    /// that holds 0 or 1 so. A zero in a light's attenuation makes the light add nothing, in a
+    /// distribution table its specular term; a one leaves the factor at the table's scale.
+    /// Either way the lookup is gone, with the vectors and dot products only it needed.
+    void FoldFlatTables(u32 zero, u32 one);
 
     union {
         u32 raw{};
@@ -402,13 +477,23 @@ struct FSConfig {
     [[nodiscard]] bool UsesSpirvIncompatibleConfig() const {
         const auto texture0_type = texture.texture0_type.Value();
         return texture0_type == Pica::TexturingRegs::TextureConfig::ShadowCube ||
-               framebuffer.shadow_rendering.Value();
+               framebuffer.shadow_rendering.Value() ||
+               // Min/max blend emulation is only implemented in the GLSL generator.
+               framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
+               framebuffer.requested_alpha_blend.RequiresMinMaxEmulation();
     }
 
     void ApplyProfile(const Profile& profile) {
         framebuffer.ApplyProfile(profile);
         texture.ApplyProfile(profile);
     }
+
+    /// For a draw whose colour nobody reads (FramebufferConfig::color_unused): drops everything
+    /// that only shapes the colour, so that all such draws share one small shader for each way
+    /// of doing scissor and depth. Games draw stencil masks and depth-only geometry with the
+    /// lighting and combiner state of the scene still set, and a GPU that cannot tell the
+    /// result is unused runs that whole program for every pixel of the mask.
+    void KeepDepthOnly();
 
     bool operator==(const FSConfig& other) const noexcept {
         return std::memcmp(this, &other, sizeof(FSConfig)) == 0;

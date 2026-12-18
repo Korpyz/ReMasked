@@ -1,6 +1,6 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/interpolation_performance.h"
@@ -9,21 +9,33 @@
 #include "common/assert.h"
 #include "common/file_util.h"
 #include <fstream>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include "common/assert.h"
+#include "common/diagnostics.h"
+#include "common/hash.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
+#include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/post_processing.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_memory_util.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #include "video_core/host_shaders/vulkan_present_anaglyph_frag.h"
+#include "video_core/host_shaders/vulkan_present_area_frag.h"
+#include "video_core/host_shaders/vulkan_present_cubic_frag.h"
 #include "video_core/host_shaders/vulkan_present_frag.h"
 #include "video_core/host_shaders/vulkan_present_interlaced_frag.h"
+#include "video_core/host_shaders/vulkan_present_light_frag.h"
+#include "video_core/host_shaders/vulkan_present_sgsr1_frag.h"
 #include "video_core/host_shaders/vulkan_present_vert.h"
 
 #include "video_core/host_shaders/vulkan_cursor_frag.h"
@@ -64,12 +76,80 @@ struct ScreenRectVertex {
 
 constexpr u32 VERTEX_BUFFER_SIZE = sizeof(ScreenRectVertex) * 8192;
 
+/// The corners of a screen drawn at (x, y) in w x h, with the texture coordinates that turn the
+/// console's image of it, which lies on its side, the way the orientation shows it
+static std::array<ScreenRectVertex, 4> ScreenVertices(const Common::Rectangle<f32>& texcoords,
+                                                      float x, float y, float w, float h,
+                                                      Layout::DisplayOrientation orientation) {
+    switch (orientation) {
+    case Layout::DisplayOrientation::Landscape:
+        return {{
+            ScreenRectVertex(x, y, texcoords.bottom, texcoords.left),
+            ScreenRectVertex(x + w, y, texcoords.bottom, texcoords.right),
+            ScreenRectVertex(x, y + h, texcoords.top, texcoords.left),
+            ScreenRectVertex(x + w, y + h, texcoords.top, texcoords.right),
+        }};
+    case Layout::DisplayOrientation::Portrait:
+        return {{
+            ScreenRectVertex(x, y, texcoords.bottom, texcoords.right),
+            ScreenRectVertex(x + w, y, texcoords.top, texcoords.right),
+            ScreenRectVertex(x, y + h, texcoords.bottom, texcoords.left),
+            ScreenRectVertex(x + w, y + h, texcoords.top, texcoords.left),
+        }};
+    case Layout::DisplayOrientation::LandscapeFlipped:
+        return {{
+            ScreenRectVertex(x, y, texcoords.top, texcoords.right),
+            ScreenRectVertex(x + w, y, texcoords.top, texcoords.left),
+            ScreenRectVertex(x, y + h, texcoords.bottom, texcoords.right),
+            ScreenRectVertex(x + w, y + h, texcoords.bottom, texcoords.left),
+        }};
+    case Layout::DisplayOrientation::PortraitFlipped:
+        return {{
+            ScreenRectVertex(x, y, texcoords.top, texcoords.left),
+            ScreenRectVertex(x + w, y, texcoords.bottom, texcoords.left),
+            ScreenRectVertex(x, y + h, texcoords.top, texcoords.right),
+            ScreenRectVertex(x + w, y + h, texcoords.bottom, texcoords.right),
+        }};
+    default:
+        LOG_ERROR(Render_Vulkan, "Unknown DisplayOrientation: {}", orientation);
+        return {};
+    }
+}
+
 constexpr std::array<f32, 4 * 4> MakeOrthographicMatrix(u32 width, u32 height) {
     // clang-format off
     return { 2.f / width, 0.f,         0.f, -1.f,
             0.f,         2.f / height, 0.f, -1.f,
             0.f,         0.f,          1.f,  0.f,
             0.f,         0.f,          0.f,  1.f};
+    // clang-format on
+}
+
+/// The same, for a frame that is drawn turned by so many degrees (clockwise as seen on the
+/// frame): a point at (x, y) of the upright picture goes to (-y, x), (-x, -y) or (y, -x)
+constexpr std::array<f32, 4 * 4> MakeOrthographicMatrix(u32 width, u32 height, u32 rotation) {
+    const f32 w = 2.f / width;
+    const f32 h = 2.f / height;
+    // clang-format off
+    switch (rotation) {
+    case 90:
+        return { 0.f, -h,   0.f,  1.f,
+                 w,    0.f, 0.f, -1.f,
+                 0.f,  0.f, 1.f,  0.f,
+                 0.f,  0.f, 0.f,  1.f};
+    case 180:
+        return {-w,    0.f, 0.f,  1.f,
+                 0.f, -h,   0.f,  1.f,
+                 0.f,  0.f, 1.f,  0.f,
+                 0.f,  0.f, 0.f,  1.f};
+    case 270:
+        return { 0.f,  h,   0.f, -1.f,
+                -w,    0.f, 0.f,  1.f,
+                 0.f,  0.f, 1.f,  0.f,
+                 0.f,  0.f, 0.f,  1.f};
+    default:
+        return MakeOrthographicMatrix(width, height);
+    }
     // clang-format on
 }
 
@@ -90,6 +170,156 @@ bool AllowsWidescreenExpansion() {
 #endif
 }
 #endif
+
+
+/// What a post-processing shader is written against: the interface of the OpenGL renderer (see
+/// post_processing_opengl.cpp, after Dolphin's), here with the screen's values from the push
+/// constants (PresentUniformData, under names of their own) and its picture from the array of
+/// screens. Names of the OpenGL renderer that stand for something else here are macros.
+constexpr std::string_view POST_PROCESSING_HEADER = R"(#version 450 core
+
+// hlsl to glsl types
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define uint2 uvec2
+#define uint3 uvec3
+#define uint4 uvec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+
+// hlsl to glsl function translation
+#define frac fract
+#define lerp mix
+
+// Output variable
+layout (location = 0) out float4 color;
+// Input coordinates
+layout (location = 0) in float2 frag_tex_coord;
+
+layout (push_constant, std140) uniform PostProcessingInfo {
+    mat4 pp_modelview_matrix;
+    vec4 pp_screen_area;
+    // Resolution: of the image the screen is in, and of one of its pixels
+    vec4 i_resolution;
+    int pp_screen_id_l;
+    int pp_screen_id_r;
+    float pp_output_rows;
+    int pp_reverse_interlaced;
+    float pp_edge_sharpness;
+    float pp_output_columns;
+    // Layer
+    int layer;
+};
+
+// Resolution the screen is drawn at, and of one of its pixels
+#define o_resolution float4(pp_output_rows, pp_output_columns, \
+                            1.0 / pp_output_rows, 1.0 / pp_output_columns)
+
+layout (set = 0, binding = 0) uniform sampler2D pp_screens[3];
+
+#ifdef ARRAY_DYNAMIC_INDEX
+#define color_texture pp_screens[pp_screen_id_l]
+#define color_texture_r pp_screens[pp_screen_id_r]
+
+float4 PPSample(int screen_id, float2 location)
+{
+    return texture(pp_screens[screen_id], location);
+}
+
+#define SampleOffset(offset) textureOffset(color_texture, frag_tex_coord, offset)
+#else
+// Without indexing by a value, color_texture and color_texture_r cannot be had: a shader that uses
+// them fails to compile with these names in the log, and the built-in one is drawn with
+#define color_texture color_texture_needs_a_gpu_that_indexes_sampler_arrays_use_Sample
+#define color_texture_r color_texture_r_needs_a_gpu_that_indexes_sampler_arrays_use_SampleLayer
+float4 PPSample(int screen_id, float2 location)
+{
+    switch (screen_id) {
+    case 0:
+        return texture(pp_screens[0], location);
+    case 1:
+        return texture(pp_screens[1], location);
+    default:
+        return texture(pp_screens[2], location);
+    }
+}
+
+#define SampleOffset(offset)                                         \
+    (pp_screen_id_l == 0 ? textureOffset(pp_screens[0], frag_tex_coord, offset) : \
+     pp_screen_id_l == 1 ? textureOffset(pp_screens[1], frag_tex_coord, offset) : \
+                           textureOffset(pp_screens[2], frag_tex_coord, offset))
+#endif
+
+// Interfacing functions
+float4 Sample()
+{
+    return PPSample(pp_screen_id_l, frag_tex_coord);
+}
+
+float4 SampleLocation(float2 location)
+{
+    return PPSample(pp_screen_id_l, location);
+}
+
+float4 SampleLayer(int layer)
+{
+    return PPSample(layer == 0 ? pp_screen_id_l : pp_screen_id_r, frag_tex_coord);
+}
+
+float2 GetResolution()
+{
+    return i_resolution.xy;
+}
+
+float2 GetInvResolution()
+{
+    return i_resolution.zw;
+}
+
+float2 GetIResolution()
+{
+    return i_resolution.xy;
+}
+
+float2 GetIInvResolution()
+{
+    return i_resolution.zw;
+}
+
+float2 GetWindowResolution()
+{
+  return o_resolution.xy;
+}
+
+float2 GetInvWindowResolution()
+{
+  return o_resolution.zw;
+}
+
+float2 GetOResolution()
+{
+    return o_resolution.xy;
+}
+
+float2 GetOInvResolution()
+{
+    return o_resolution.zw;
+}
+
+float2 GetCoordinates()
+{
+    return frag_tex_coord;
+}
+
+void SetOutput(float4 color_in)
+{
+    color = color_in;
+}
+
+#line 1
+)";
 
 static bool IsLowRefreshRate() {
 #if (defined(__APPLE__) || defined(ENABLE_SDL2)) && !defined(HAVE_LIBRETRO)
@@ -155,7 +385,7 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
                                          renderpass_cache,
                                          update_queue,
                                          main_present_window.ImageCount()},
-      present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32} {
+      present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32}, draw_meter{instance} {
 #ifdef ENABLE_MM3D_PRESENTATION
     const auto& primary_layout = render_window.GetFramebufferLayout();
     MM3D::Widescreen::UpdateLayoutSupport(true, primary_layout.top_screen_enabled && AllowsWidescreenExpansion(),
@@ -164,6 +394,10 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     CompileShaders();
     BuildLayouts();
     BuildPipelines();
+    LoadCustomShaders();
+    preset_runner = std::make_unique<ShaderPresetRunner>(instance, scheduler,
+                                                         main_present_window.GetSurfaceFormat());
+    LoadShaderPreset();
     if (secondary_window
 #if defined(ANDROID) && defined(ENABLE_MM3D_PRESENTATION)
         && secondary_window->GetWindowInfo().render_surface != nullptr
@@ -178,6 +412,8 @@ RendererVulkan::~RendererVulkan() {
 #if defined(ANDROID) && defined(ENABLE_MM3D_PRESENTATION)
     MM3D::AndroidCast::native_dual_screen.store(false);
 #endif
+    system.frame_limiter.SetPacingScale(1.0);
+
     vk::Device device = instance.GetDevice();
     scheduler.Finish();
     main_present_window.WaitPresent();
@@ -186,6 +422,7 @@ RendererVulkan::~RendererVulkan() {
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
         device.destroyPipeline(present_pipelines[i]);
+        device.destroyPipeline(opaque_present_pipelines[i]);
         device.destroyShaderModule(present_shaders[i]);
     }
 
@@ -218,6 +455,7 @@ void RendererVulkan::PrepareRendertarget() {
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
             screen_infos[i].image_view = texture.image_view;
+            screen_infos[i].image = vk::Image{};
             FillScreen(color_fill.AsVector(), texture);
             continue;
         }
@@ -231,30 +469,130 @@ void RendererVulkan::PrepareRendertarget() {
     }
 }
 
-void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& layout) {
-    const auto sampler = present_samplers[!Settings::values.filter_mode.GetValue()];
+std::optional<std::vector<vk::ClearRect>> RendererVulkan::UncoveredParts(
+    const Frame& frame, const Layout::FramebufferLayout& layout) const {
+    if (layout.render_3d_mode != Settings::StereoRenderOption::Off || layout.width == 0 ||
+        layout.height == 0) {
+        return std::nullopt;
+    }
+    struct Part {
+        s32 left, top, right, bottom;
+    };
+    std::vector<Part> parts{
+        Part{0, 0, static_cast<s32>(frame.width), static_cast<s32>(frame.height)}};
+    const auto take_out = [&](const Common::Rectangle<u32>& screen) {
+        // Where the screen comes to lie in the frame, see MakeOrthographicMatrix, only with pixels
+        // that are covered in full
+        const float left = static_cast<float>(screen.left) / static_cast<float>(layout.width);
+        const float right = static_cast<float>(screen.right) / static_cast<float>(layout.width);
+        const float top = static_cast<float>(screen.top) / static_cast<float>(layout.height);
+        const float bottom = static_cast<float>(screen.bottom) / static_cast<float>(layout.height);
+        std::array<float, 4> box{left, top, right, bottom};
+        switch (frame_rotation) {
+        case 90:
+            box = {1.f - bottom, left, 1.f - top, right};
+            break;
+        case 180:
+            box = {1.f - right, 1.f - bottom, 1.f - left, 1.f - top};
+            break;
+        case 270:
+            box = {top, 1.f - right, bottom, 1.f - left};
+            break;
+        default:
+            break;
+        }
+        const float width = static_cast<float>(frame.width);
+        const float height = static_cast<float>(frame.height);
+        const Part covered{static_cast<s32>(std::ceil(box[0] * width - 0.01f)),
+                           static_cast<s32>(std::ceil(box[1] * height - 0.01f)),
+                           static_cast<s32>(std::floor(box[2] * width + 0.01f)),
+                           static_cast<s32>(std::floor(box[3] * height + 0.01f))};
+        std::vector<Part> rest;
+        for (const Part& part : parts) {
+            const Part both{std::max(part.left, covered.left), std::max(part.top, covered.top),
+                            std::min(part.right, covered.right),
+                            std::min(part.bottom, covered.bottom)};
+            if (both.left >= both.right || both.top >= both.bottom) {
+                rest.push_back(part);
+                continue;
+            }
+            const std::array pieces{Part{part.left, part.top, part.right, both.top},
+                                    Part{part.left, both.bottom, part.right, part.bottom},
+                                    Part{part.left, both.top, both.left, both.bottom},
+                                    Part{both.right, both.top, part.right, both.bottom}};
+            for (const Part& piece : pieces) {
+                if (piece.left < piece.right && piece.top < piece.bottom) {
+                    rest.push_back(piece);
+                }
+            }
+        }
+        parts = std::move(rest);
+    };
+    // (The one below may be seen through the one above)
+    const bool swapped = Settings::values.swap_screen.GetValue();
+    if (layout.top_screen_enabled && (!swapped || layout.top_opacity >= 1)) {
+        take_out(layout.top_screen);
+    }
+    if (layout.bottom_screen_enabled && (swapped || layout.bottom_opacity >= 1)) {
+        take_out(layout.bottom_screen);
+    }
+    std::vector<vk::ClearRect> rects;
+    for (const Part& part : parts) {
+        rects.push_back(vk::ClearRect{
+            .rect = vk::Rect2D{.offset = {part.left, part.top},
+                               .extent = {static_cast<u32>(part.right - part.left),
+                                          static_cast<u32>(part.bottom - part.top)}},
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        });
+    }
+    return rects;
+}
+
+void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& layout, bool clear,
+                                 std::vector<vk::ClearRect> parts_to_clear) {
+    // (Snapdragon Game Super Resolution starts from the filtered picture. A post-processing shader
+    // or a 3D mode takes the place of the upscalers, see ChoosePresentPipeline.)
+    const bool linear =
+        Settings::values.filter_mode.GetValue() ||
+        (Settings::values.screen_upscaling.GetValue() != Settings::ScreenUpscaling::Filter &&
+         current_pipeline == 0);
     const auto present_set = present_heap.Commit();
     for (u32 index = 0; index < screen_infos.size(); index++) {
+        // (A screen that is averaged for being shown smaller is read through the filter whatever
+        // the setting: its samples lie between two pixels of the image to take both, see
+        // vulkan_present_area.frag)
+        const auto& place = index < 2 ? layout.top_screen : layout.bottom_screen;
+        const bool filtered = linear || Supersamples(index, static_cast<float>(place.GetWidth()),
+                                                     static_cast<float>(place.GetHeight()));
         update_queue.AddImageSampler(present_set, 0, index, screen_infos[index].image_view,
-                                     sampler);
+                                     present_samplers[!filtered]);
     }
 
     renderpass_cache.EndRendering();
     scheduler.Record([this, layout, frame, present_set,
-                      renderpass = main_present_window.Renderpass(),
+                      renderpass = clear ? frame->renderpass : frame->renderpass_uncleared,
+                      parts = std::move(parts_to_clear),
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            // It was to get its image of the display here and there was none to be had
+            // (PresentWindow::GetRenderFrame): nothing is drawn, see drawn_frame
+            return;
+        }
+        draw_meter.Begin(cmdbuf);
+        // (the frame is as large as the layout, or the layout lying on its side)
         const vk::Viewport viewport = {
             .x = 0.0f,
             .y = 0.0f,
-            .width = static_cast<float>(layout.width),
-            .height = static_cast<float>(layout.height),
+            .width = static_cast<float>(frame->width),
+            .height = static_cast<float>(frame->height),
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
 
         const vk::Rect2D scissor = {
             .offset = {0, 0},
-            .extent = {layout.width, layout.height},
+            .extent = {frame->width, frame->height},
         };
 
         cmdbuf.setViewport(0, viewport);
@@ -275,13 +613,67 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
         };
 
         cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+        if (!parts.empty()) {
+            const vk::ClearAttachment attachment = {
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .colorAttachment = 0,
+                .clearValue = clear,
+            };
+            cmdbuf.clearAttachments(attachment, parts);
+        }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, present_pipelines[index]);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, present_set, {});
     });
 }
 
+float RendererVulkan::NativeScale(const Layout::FramebufferLayout& layout) const {
+    float scale = 0.f;
+    const auto take = [&](bool shown, const Common::Rectangle<u32>& place, u32 screen_id) {
+        const float across = static_cast<float>(std::max(place.GetWidth(), place.GetHeight()));
+        const ScreenInfo& info = screen_infos[screen_id];
+        if (!shown || across < 1.f || info.image_width == 0) {
+            return;
+        }
+        // The screen's pixels in the image it is in, along its longer side. (The console's
+        // image lies on its side: left and right are along the image's rows, see
+        // RasterizerVulkan::AccelerateDisplay, which only shows where the screen is a part of
+        // an image of another shape.)
+        const auto& coords = info.texcoords;
+        const float wide =
+            std::abs(coords.right - coords.left) * static_cast<float>(info.image_height);
+        const float high =
+            std::abs(coords.bottom - coords.top) * static_cast<float>(info.image_width);
+        scale = std::max(scale, std::max(wide, high) / across);
+    };
+    take(layout.top_screen_enabled, layout.top_screen, 0);
+    take(layout.bottom_screen_enabled, layout.bottom_screen, 2);
+    return std::min(scale, 1.f);
+}
+
 void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
                                     bool flipped) {
+#ifdef ANDROID
+    // The screens are drawn as large as they are in the game's own pixels, and the display's
+    // hardware enlarges the picture, as the console sends its pictures to its displays. Not where
+    // the enlarging is done here: by an upscaler, in steps of whole pixels, or for a stereo mode.
+    // Nor with a post-processing shader, which is written for the size the screens are shown at.
+    // (The swapchain is made anew at the next image where it asks for another size.)
+    const bool native =
+        Settings::values.screen_upscaling.GetValue() == Settings::ScreenUpscaling::Filter &&
+        !Settings::values.use_integer_scaling.GetValue() &&
+        layout.render_3d_mode == Settings::StereoRenderOption::Off &&
+        PipelineFor(layout.render_3d_mode) == 0 && !preset_runner->Active();
+    float native_scale = native ? NativeScale(layout) : 0.f;
+    if (native_scale > 0.f && !Settings::values.filter_mode.GetValue()) {
+        // Without filtering the pixels are to stay sharp, and the display's hardware can only
+        // filter: the screens are enlarged here, unfiltered, by the largest whole multiple that
+        // fits, and the display stretches only what is left (less than twice; nothing where the
+        // multiple fits exactly, which is the full size again)
+        const float whole = std::max(1.f, std::floor(1.f / native_scale + 1e-3f));
+        native_scale = std::min(1.f, native_scale * whole);
+    }
+    window.SetNativeScale(native_scale);
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::InterpolationPerformance::Tick(MM3D::CameraMidpoint::enabled.load(),MM3D::CameraMidpoint::present_60.load());
 #endif
@@ -380,22 +772,43 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
 #ifdef ENABLE_MM3D_PRESENTATION
         const auto input_timing=MM3D::InputLatency::BeginFrame();
 #endif
+        const bool direct = window.DrawsIntoSwapchain();
         Frame* frame;
         {
 #ifdef ENABLE_MM3D_PRESENTATION
         MM3D::InterpolationPerformance::Scope timing{MM3D::InterpolationPerformance::Part::AcquireFrame};
 #endif
         frame = window.GetRenderFrame();
+        if (!frame) return;
         }
 #ifdef ENABLE_MM3D_PRESENTATION
         frame->input_timing=input_timing;
         frame->interpolated_pair=passes==2;
 #endif
 
-        if (layout.width != frame->width || layout.height != frame->height) {
-            window.WaitPresent();
-            scheduler.Finish();
-            window.RecreateFrame(frame, layout.width, layout.height);
+        // Where the display's panel lies turned the frame is drawn the way it lies
+        if (direct) {
+            if (!frame) {
+                // There is nothing to show it on
+                return;
+            }
+            frame_rotation = frame->rotation;
+        } else {
+            frame_rotation = window.PreRotation();
+            const bool sideways = frame_rotation == 90 || frame_rotation == 270;
+            u32 frame_width = sideways ? layout.height : layout.width;
+            u32 frame_height = sideways ? layout.width : layout.height;
+#ifdef ANDROID
+            if (window.IsOutputReduced()) {
+                frame_width = window.Extent().width;
+                frame_height = window.Extent().height;
+            }
+#endif
+            if (frame_width != frame->width || frame_height != frame->height) {
+                window.WaitPresent();
+                scheduler.Finish();
+                window.RecreateFrame(frame, frame_width, frame_height);
+            }
         }
 
         clear_color.float32[0] = Settings::values.bg_red.GetValue();
@@ -420,12 +833,18 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
             MM3D::InterpolationPerformance::Part::MidpointPass :
             MM3D::InterpolationPerformance::Part::NativePass));
 #endif
-        scheduler.Flush(frame->render_ready);
+        frame_rotation = 0;
+        if (direct) {
+            // (Of a frame that gets its image on the render thread they are not known yet)
+            scheduler.FlushLate(&frame->render_ready, &frame->image_acquired);
+        } else {
+            scheduler.Flush(frame->render_ready);
+        }
         {
 #ifdef ENABLE_MM3D_PRESENTATION
         MM3D::InterpolationPerformance::Scope timing{MM3D::InterpolationPerformance::Part::Present};
 #endif
-        window.Present(frame);
+        window.Present(frame, composing_vblank);
         }
 #ifdef ENABLE_MM3D_PRESENTATION
         midpoint_presenting=false;
@@ -464,7 +883,10 @@ void RendererVulkan::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuff
                                       screen_info)) {
         // Reset the screen info's display texture to its own permanent texture
         screen_info.image_view = screen_info.texture.image_view;
+        screen_info.image = vk::Image{};
         screen_info.texcoords = {0.f, 0.f, 1.f, 1.f};
+        screen_info.image_width = screen_info.texture.width;
+        screen_info.image_height = screen_info.texture.height;
 
         ASSERT(false);
     }
@@ -482,6 +904,18 @@ void RendererVulkan::CompileShaders() {
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
     present_shaders[2] = Compile(HostShaders::VULKAN_PRESENT_INTERLACED_FRAG,
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
+    present_shaders[SGSR_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_SGSR1_FRAG,
+                                             vk::ShaderStageFlagBits::eFragment, device, preamble);
+    const std::string edge_preamble = fmt::format("{}\n#define EDGE_DIRECTION", preamble);
+    present_shaders[SGSR_EDGE_PIPELINE] =
+        Compile(HostShaders::VULKAN_PRESENT_SGSR1_FRAG, vk::ShaderStageFlagBits::eFragment, device,
+                edge_preamble);
+    present_shaders[LIGHT_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_LIGHT_FRAG,
+                                              vk::ShaderStageFlagBits::eFragment, device, preamble);
+    present_shaders[CUBIC_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_CUBIC_FRAG,
+                                              vk::ShaderStageFlagBits::eFragment, device, preamble);
+    present_shaders[AREA_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_AREA_FRAG,
+                                             vk::ShaderStageFlagBits::eFragment, device, preamble);
 
     cursor_vertex_shader =
         Compile(HostShaders::VULKAN_CURSOR_VERT, vk::ShaderStageFlagBits::eVertex, device);
@@ -533,7 +967,8 @@ void RendererVulkan::BuildLayouts() {
     cursor_pipeline_layout = instance.GetDevice().createPipelineLayoutUnique(cursor_layout_info);
 }
 
-void RendererVulkan::BuildPipelines() {
+vk::Pipeline RendererVulkan::BuildPresentPipeline(vk::ShaderModule fragment_shader,
+                                                  bool blends, bool premultiplied) const {
     const vk::VertexInputBindingDescription binding = {
         .binding = 0,
         .stride = sizeof(ScreenRectVertex),
@@ -582,12 +1017,12 @@ void RendererVulkan::BuildPipelines() {
     };
 
     const vk::PipelineColorBlendAttachmentState colorblend_attachment = {
-        .blendEnable = true,
-        .srcColorBlendFactor = vk::BlendFactor::eConstantAlpha,
-        .dstColorBlendFactor = vk::BlendFactor::eOneMinusConstantAlpha,
+        .blendEnable = blends,
+        .srcColorBlendFactor = premultiplied ? vk::BlendFactor::eOne : vk::BlendFactor::eConstantAlpha,
+        .dstColorBlendFactor = premultiplied ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eOneMinusConstantAlpha,
         .colorBlendOp = vk::BlendOp::eAdd,
-        .srcAlphaBlendFactor = vk::BlendFactor::eConstantAlpha,
-        .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusConstantAlpha,
+        .srcAlphaBlendFactor = premultiplied ? vk::BlendFactor::eOne : vk::BlendFactor::eConstantAlpha,
+        .dstAlphaBlendFactor = premultiplied ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eOneMinusConstantAlpha,
         .alphaBlendOp = vk::BlendOp::eAdd,
         .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                           vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
@@ -627,62 +1062,62 @@ void RendererVulkan::BuildPipelines() {
         .stencilTestEnable = false,
     };
 
-    for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
-        const std::array shader_stages = {
-            vk::PipelineShaderStageCreateInfo{
-                .stage = vk::ShaderStageFlagBits::eVertex,
-                .module = present_vertex_shader,
-                .pName = "main",
-            },
-            vk::PipelineShaderStageCreateInfo{
-                .stage = vk::ShaderStageFlagBits::eFragment,
-                .module = present_shaders[i],
-                .pName = "main",
-            },
-        };
+    const std::array shader_stages = {
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = present_vertex_shader,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = fragment_shader,
+            .pName = "main",
+        },
+    };
 
-        const vk::GraphicsPipelineCreateInfo pipeline_info = {
-            .stageCount = static_cast<u32>(shader_stages.size()),
-            .pStages = shader_stages.data(),
-            .pVertexInputState = &vertex_input_info,
-            .pInputAssemblyState = &input_assembly,
-            .pViewportState = &viewport_info,
-            .pRasterizationState = &raster_state,
-            .pMultisampleState = &multisampling,
-            .pDepthStencilState = &depth_info,
-            .pColorBlendState = &color_blending,
-            .pDynamicState = &dynamic_info,
-            .layout = *present_pipeline_layout,
-            .renderPass = main_present_window.Renderpass(),
-        };
+    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+        .stageCount = static_cast<u32>(shader_stages.size()),
+        .pStages = shader_stages.data(),
+        .pVertexInputState = &vertex_input_info,
+        .pInputAssemblyState = &input_assembly,
+        .pViewportState = &viewport_info,
+        .pRasterizationState = &raster_state,
+        .pMultisampleState = &multisampling,
+        .pDepthStencilState = &depth_info,
+        .pColorBlendState = &color_blending,
+        .pDynamicState = &dynamic_info,
+        .layout = *present_pipeline_layout,
+        .renderPass = main_present_window.Renderpass(),
+    };
 
+    try {
         const auto [result, pipeline] =
             instance.GetDevice().createGraphicsPipeline({}, pipeline_info);
-        ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build present pipelines");
-        present_pipelines[i] = pipeline;
-#ifdef ENABLE_MM3D_PRESENTATION
-        if (i == 0) {
-            // The replay layer already contains premultiplied RGB and coverage alpha.
-            auto attachment = colorblend_attachment;
-            attachment.srcColorBlendFactor = vk::BlendFactor::eOne;
-            attachment.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
-            attachment.srcAlphaBlendFactor = vk::BlendFactor::eOne;
-            attachment.dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
-            auto blending = color_blending;
-            blending.pAttachments = &attachment;
-            auto info = pipeline_info;
-            info.pColorBlendState = &blending;
-            const auto [prompt_result, created] = instance.GetDevice().createGraphicsPipeline({}, info);
-            ASSERT_MSG(prompt_result == vk::Result::eSuccess, "Unable to build prompt composite pipeline");
-            prompt_pipeline = created;
-            // A scene's framebuffer alpha is not UI coverage. Copy RGB opaquely.
-            attachment.blendEnable = false;
-            const auto [midpoint_result, opaque] = instance.GetDevice().createGraphicsPipeline({}, info);
-            ASSERT_MSG(midpoint_result == vk::Result::eSuccess, "Unable to build midpoint composite pipeline");
-            midpoint_pipeline = opaque;
+        if (result == vk::Result::eSuccess) {
+            return pipeline;
         }
-#endif
+        LOG_ERROR(Render_Vulkan, "A present pipeline could not be made: {}", vk::to_string(result));
+    } catch (const vk::SystemError& err) {
+        LOG_ERROR(Render_Vulkan, "A present pipeline could not be made: {}", err.what());
     }
+    return {};
+}
+
+void RendererVulkan::BuildPipelines() {
+    // (The post-processing shaders' ones are made when they are loaded)
+    for (u32 i = 0; i < CUSTOM_PIPELINE; i++) {
+        for (const bool blends : {true, false}) {
+            const vk::Pipeline pipeline = BuildPresentPipeline(present_shaders[i], blends);
+            ASSERT_MSG(pipeline, "Unable to build present pipelines");
+            (blends ? present_pipelines : opaque_present_pipelines)[i] = pipeline;
+        }
+    }
+
+#ifdef ENABLE_MM3D_PRESENTATION
+    prompt_pipeline = BuildPresentPipeline(present_shaders[0], true, true);
+    midpoint_pipeline = BuildPresentPipeline(present_shaders[0], false);
+    ASSERT_MSG(prompt_pipeline && midpoint_pipeline, "Unable to build ReMasked composite pipelines");
+#endif
 
     // Build cursor pipeline (simple position-only, inverted color blending)
     {
@@ -927,66 +1362,198 @@ void RendererVulkan::FillScreen(Common::Vec3<u8> color, const TextureInfo& textu
     });
 }
 
-void RendererVulkan::ReloadPipeline(Settings::StereoRenderOption render_3d) {
+u32 RendererVulkan::PipelineFor(Settings::StereoRenderOption render_3d) const {
     switch (render_3d) {
     case Settings::StereoRenderOption::Anaglyph:
-        current_pipeline = 1;
-        break;
+        return present_pipelines[CUSTOM_ANAGLYPH_PIPELINE] ? CUSTOM_ANAGLYPH_PIPELINE : 1;
     case Settings::StereoRenderOption::Interlaced:
     case Settings::StereoRenderOption::ReverseInterlaced:
-        current_pipeline = 2;
-        draw_info.reverse_interlaced = render_3d == Settings::StereoRenderOption::ReverseInterlaced;
-        break;
+        return 2;
     default:
-        current_pipeline = 0;
-        break;
+        // (As with OpenGL: also for the two pictures of the side by side modes)
+        return present_pipelines[CUSTOM_PIPELINE] ? CUSTOM_PIPELINE : 0;
     }
 }
 
+void RendererVulkan::LoadCustomShaders() {
+    // ("None (builtin)", "Dubois (builtin)", and on Android "Horizontal (builtin)" where the mono
+    // one is read while a 3D mode is set)
+    const auto custom = [](const std::string& name) {
+        return name.empty() || name.ends_with("(builtin)") ? std::string{} : name;
+    };
+    const std::array<std::string, 2> wanted = {
+        custom(Settings::values.pp_shader_name.GetValue()),
+        custom(Settings::values.anaglyph_shader_name.GetValue()),
+    };
+    const vk::Device device = instance.GetDevice();
+    for (u32 k = 0; k < wanted.size(); k++) {
+        const u32 index = CUSTOM_PIPELINE + k;
+        const bool anaglyph = index == CUSTOM_ANAGLYPH_PIPELINE;
+        // (Read again each time: a shader that is being written is taken anew once it is saved)
+        const std::string source =
+            wanted[k].empty() ? std::string{}
+                              : VideoCore::GetPostProcessingShaderSource(anaglyph, wanted[k]);
+        if (wanted[k] == custom_shader_names[k] && source == custom_shader_sources[k]) {
+            continue;
+        }
+        custom_shader_names[k] = wanted[k];
+        custom_shader_sources[k] = source;
+
+        // The one before may still be drawn with by what is on its way to the GPU
+        if (present_shaders[index]) {
+            scheduler.Finish();
+            device.destroyPipeline(present_pipelines[index]);
+            device.destroyPipeline(opaque_present_pipelines[index]);
+            device.destroyShaderModule(present_shaders[index]);
+            present_pipelines[index] = vk::Pipeline{};
+            opaque_present_pipelines[index] = vk::Pipeline{};
+            present_shaders[index] = vk::ShaderModule{};
+        }
+        if (wanted[k].empty()) {
+            continue;
+        }
+        if (source.empty()) {
+            LOG_ERROR(Render_Vulkan,
+                      "Post-processing shader {}.glsl not found in {}, the built-in one is used",
+                      wanted[k], anaglyph ? "shaders/anaglyph" : "shaders");
+            continue;
+        }
+        const std::string code = fmt::format("{}{}", POST_PROCESSING_HEADER, source);
+        const std::string_view preamble =
+            instance.IsImageArrayDynamicIndexSupported() ? "#define ARRAY_DYNAMIC_INDEX" : "";
+        const std::vector<u32> spirv =
+            CompileGLSL(code, vk::ShaderStageFlagBits::eFragment, preamble);
+        const vk::ShaderModule module =
+            spirv.empty() ? vk::ShaderModule{} : CompileSPV(spirv, device);
+        if (!module) {
+            LOG_ERROR(Render_Vulkan,
+                      "Post-processing shader {} could not be compiled (see the shader's log "
+                      "above), the built-in one is used",
+                      wanted[k]);
+            continue;
+        }
+        const vk::Pipeline blending = BuildPresentPipeline(module, true);
+        const vk::Pipeline opaque = BuildPresentPipeline(module, false);
+        if (!blending || !opaque) {
+            device.destroyPipeline(blending);
+            device.destroyPipeline(opaque);
+            device.destroyShaderModule(module);
+            LOG_ERROR(Render_Vulkan,
+                      "Post-processing shader {} cannot be drawn with, the built-in one is used",
+                      wanted[k]);
+            continue;
+        }
+        present_shaders[index] = module;
+        present_pipelines[index] = blending;
+        opaque_present_pipelines[index] = opaque;
+        LOG_INFO(Render_Vulkan, "Post-processing shader {} loaded{}", wanted[k],
+                 anaglyph ? " for anaglyph 3D" : "");
+    }
+}
+
+u32 RendererVulkan::ChoosePresentPipeline(u32 screen_id, float width, float height) {
+    const ScreenInfo& screen_info = screen_infos[screen_id];
+    // (The screens lie on their side in memory: left and right are along the image's height)
+    const auto& texcoords = screen_info.texcoords;
+    const Common::Vec4f area =
+        Common::MakeVec(std::min(texcoords.top, texcoords.bottom),
+                        std::min(texcoords.left, texcoords.right),
+                        std::max(texcoords.top, texcoords.bottom),
+                        std::max(texcoords.left, texcoords.right));
+    draw_info.screen_area = area;
+    const float image_width = static_cast<float>(std::max(screen_info.image_width, 1u));
+    const float image_height = static_cast<float>(std::max(screen_info.image_height, 1u));
+    draw_info.image_size =
+        Common::MakeVec(image_width, image_height, 1.0f / image_width, 1.0f / image_height);
+    draw_info.edge_sharpness =
+        static_cast<float>(Settings::values.screen_upscaling_sharpness.GetValue()) / 100.0f;
+    if (Supersamples(screen_id, width, height)) {
+        return AREA_PIPELINE;
+    }
+    const auto upscaling = Common::Diagnostics::ComparesWithoutUpscaling()
+                               ? Settings::ScreenUpscaling::Filter
+                               : Settings::values.screen_upscaling.GetValue();
+    if (current_pipeline != 0 || upscaling == Settings::ScreenUpscaling::Filter ||
+        (screen_id == 2 && !Settings::values.screen_upscaling_bottom.GetValue())) {
+        return current_pipeline;
+    }
+    // Only for a picture that is made larger: at its size, or smaller, there is nothing to add
+    const float pixels_across = (area.z - area.x) * image_width;
+    const float pixels_along = (area.w - area.y) * image_height;
+    const bool enlarged = width * output_scale > pixels_across * 1.02f ||
+                          height * output_scale > pixels_along * 1.02f;
+    if (!enlarged) {
+        return current_pipeline;
+    }
+    switch (upscaling) {
+    case Settings::ScreenUpscaling::SGSR1:
+        return SGSR_PIPELINE;
+    case Settings::ScreenUpscaling::SGSR1Edge:
+        return SGSR_EDGE_PIPELINE;
+    case Settings::ScreenUpscaling::Light:
+        return LIGHT_PIPELINE;
+    case Settings::ScreenUpscaling::Cubic:
+        return CUBIC_PIPELINE;
+    default:
+        return current_pipeline;
+    }
+}
+
+bool RendererVulkan::Supersamples(u32 screen_id, float width, float height) const {
+    // (A post-processing shader or a 3D mode draws the screens its own way)
+    if (current_pipeline != 0 || !Settings::values.screen_supersampling.GetValue() ||
+        Common::Diagnostics::ComparesWithoutUpscaling() ||
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::NoSupersampling) != 0) {
+        return false;
+    }
+    const ScreenInfo& screen_info = screen_infos[screen_id];
+    if (screen_info.upright || screen_info.image_width == 0 || screen_info.image_height == 0) {
+        return false;
+    }
+    // The screen's pixels in its image (the screens lie on their side in memory: left and right
+    // are along the image's height) against the frame's pixels it is drawn on, the longer sides
+    // and the shorter ones: which way round the screen is shown does not matter then
+    const auto& texcoords = screen_info.texcoords;
+    const float across = std::abs(texcoords.bottom - texcoords.top) *
+                         static_cast<float>(screen_info.image_width);
+    const float along = std::abs(texcoords.right - texcoords.left) *
+                        static_cast<float>(screen_info.image_height);
+    const float shown_long = std::max(width, height) * output_scale;
+    const float shown_short = std::min(width, height) * output_scale;
+    return std::max(across, along) > shown_long * 1.02f ||
+           std::min(across, along) > shown_short * 1.02f;
+}
+
 void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, float h,
-                                      Layout::DisplayOrientation orientation, float opacity) {
+                                      Layout::DisplayOrientation orientation, float opacity,
+                                      vk::Pipeline composite_pipeline) {
     const ScreenInfo& screen_info = screen_infos[screen_id];
     const auto& texcoords = screen_info.texcoords;
+    const bool upright = orientation == Layout::DisplayOrientation::Portrait ||
+                         orientation == Layout::DisplayOrientation::PortraitFlipped;
 
     std::array<ScreenRectVertex, 4> vertices;
-    switch (orientation) {
-    case Layout::DisplayOrientation::Landscape:
+    u32 pipeline = current_pipeline;
+    if (screen_info.upright) {
+        // A shader preset's picture, already the way the screen is shown and at its size
         vertices = {{
-            ScreenRectVertex(x, y, texcoords.bottom, texcoords.left),
-            ScreenRectVertex(x + w, y, texcoords.bottom, texcoords.right),
-            ScreenRectVertex(x, y + h, texcoords.top, texcoords.left),
-            ScreenRectVertex(x + w, y + h, texcoords.top, texcoords.right),
+            ScreenRectVertex(x, y, 0.f, 0.f),
+            ScreenRectVertex(x + w, y, 1.f, 0.f),
+            ScreenRectVertex(x, y + h, 0.f, 1.f),
+            ScreenRectVertex(x + w, y + h, 1.f, 1.f),
         }};
-        break;
-    case Layout::DisplayOrientation::Portrait:
-        vertices = {{
-            ScreenRectVertex(x, y, texcoords.bottom, texcoords.right),
-            ScreenRectVertex(x + w, y, texcoords.top, texcoords.right),
-            ScreenRectVertex(x, y + h, texcoords.bottom, texcoords.left),
-            ScreenRectVertex(x + w, y + h, texcoords.top, texcoords.left),
-        }};
-        std::swap(h, w);
-        break;
-    case Layout::DisplayOrientation::LandscapeFlipped:
-        vertices = {{
-            ScreenRectVertex(x, y, texcoords.top, texcoords.right),
-            ScreenRectVertex(x + w, y, texcoords.top, texcoords.left),
-            ScreenRectVertex(x, y + h, texcoords.bottom, texcoords.right),
-            ScreenRectVertex(x + w, y + h, texcoords.bottom, texcoords.left),
-        }};
-        break;
-    case Layout::DisplayOrientation::PortraitFlipped:
-        vertices = {{
-            ScreenRectVertex(x, y, texcoords.top, texcoords.left),
-            ScreenRectVertex(x + w, y, texcoords.bottom, texcoords.left),
-            ScreenRectVertex(x, y + h, texcoords.top, texcoords.right),
-            ScreenRectVertex(x + w, y + h, texcoords.bottom, texcoords.right),
-        }};
-        std::swap(h, w);
-        break;
-    default:
-        LOG_ERROR(Render_Vulkan, "Unknown DisplayOrientation: {}", orientation);
-        break;
+        // (All of its image, for the shader's keeping to the screen's part of it)
+        draw_info.screen_area = Common::MakeVec(0.f, 0.f, 1.f, 1.f);
+        const float image_width = static_cast<float>(std::max(screen_info.image_width, 1u));
+        const float image_height = static_cast<float>(std::max(screen_info.image_height, 1u));
+        draw_info.image_size =
+            Common::MakeVec(image_width, image_height, 1.0f / image_width, 1.0f / image_height);
+    } else {
+        pipeline = ChoosePresentPipeline(screen_id, upright ? w : h, upright ? h : w);
+        vertices = ScreenVertices(texcoords, x, y, w, h, orientation);
+        if (upright) {
+            std::swap(h, w);
+        }
     }
 
     const u64 size = sizeof(ScreenRectVertex) * vertices.size();
@@ -994,18 +1561,22 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, 
     std::memcpy(data, vertices.data(), size);
     vertex_buffer.Commit(size);
 
-    const u32 scale_factor = GetResolutionScaleFactor();
-    draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info.texture.width * scale_factor),
-                        static_cast<f32>(screen_info.texture.height * scale_factor),
-                        1.0f / static_cast<f32>(screen_info.texture.width * scale_factor),
-                        1.0f / static_cast<f32>(screen_info.texture.height * scale_factor));
-    draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
+    draw_info.output_rows = h * output_scale;
+    draw_info.output_columns = w * output_scale;
     draw_info.screen_id_l = screen_id;
     draw_info.opacity = opacity;
+    // (A post-processing shader's second layer is the same picture here)
+    draw_info.screen_id_r = screen_id;
 
-    scheduler.Record([this, offset = offset, info = draw_info](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, offset = offset, info = draw_info, frame = drawn_frame,
+                      pipeline = composite_pipeline ? composite_pipeline :
+                          (layer_blends ? present_pipelines : opaque_present_pipelines)[pipeline]](
+                         vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         const u32 first_vertex = static_cast<u32>(offset) / sizeof(ScreenRectVertex);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.pushConstants(*present_pipeline_layout,
                              vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
                              0, sizeof(info), &info);
@@ -1067,18 +1638,29 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
     std::memcpy(data, vertices.data(), size);
     vertex_buffer.Commit(size);
 
-    const u32 scale_factor = GetResolutionScaleFactor();
-    draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info_l.texture.width * scale_factor),
-                        static_cast<f32>(screen_info_l.texture.height * scale_factor),
-                        1.0f / static_cast<f32>(screen_info_l.texture.width * scale_factor),
-                        1.0f / static_cast<f32>(screen_info_l.texture.height * scale_factor));
-    draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
+    draw_info.output_rows = h * output_scale;
+    draw_info.output_columns = w * output_scale;
     draw_info.screen_id_l = screen_id_l;
     draw_info.screen_id_r = screen_id_r;
+    // (The part of its image the screen is, as ChoosePresentPipeline says it for one screen)
+    draw_info.screen_area = Common::MakeVec(
+        std::min(texcoords.top, texcoords.bottom), std::min(texcoords.left, texcoords.right),
+        std::max(texcoords.top, texcoords.bottom), std::max(texcoords.left, texcoords.right));
+    // (For a post-processing shader's i_resolution)
+    const float image_width = static_cast<float>(std::max(screen_info_l.image_width, 1u));
+    const float image_height = static_cast<float>(std::max(screen_info_l.image_height, 1u));
+    draw_info.image_size =
+        Common::MakeVec(image_width, image_height, 1.0f / image_width, 1.0f / image_height);
 
-    scheduler.Record([this, offset = offset, info = draw_info](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, offset = offset, info = draw_info, frame = drawn_frame,
+                      pipeline = (layer_blends ? present_pipelines
+                                               : opaque_present_pipelines)[current_pipeline]](
+                         vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         const u32 first_vertex = static_cast<u32>(offset) / sizeof(ScreenRectVertex);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.pushConstants(*present_pipeline_layout,
                              vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
                              0, sizeof(info), &info);
@@ -1089,6 +1671,7 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
 }
 
 void RendererVulkan::ApplySecondLayerOpacity(float alpha) {
+    layer_blends = alpha < 1.0f;
     scheduler.Record([alpha](vk::CommandBuffer cmdbuf) {
         const std::array<float, 4> blend_constants = {0.0f, 0.0f, 0.0f, alpha};
         cmdbuf.setBlendConstants(blend_constants.data());
@@ -1107,15 +1690,14 @@ void RendererVulkan::DrawMidpointTop(const Common::Rectangle<u32>& top) {
         const auto set=present_heap.Commit();
         for(u32 i=0;i<3;++i)update_queue.AddImageSampler(set,0,i,layer.View(),present_samplers[0]);
         const auto pipeline=std::string_view(id)=="@camera_midpoint"?midpoint_pipeline:prompt_pipeline;
-        scheduler.Record([this,set,pipeline](vk::CommandBuffer cmd) {
-            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline);
+        scheduler.Record([this,set](vk::CommandBuffer cmd) {
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*present_pipeline_layout,0,set,{});
         });
         screen_infos[2].texcoords={
             float(layer.y+layer.viewport_height)/layer.Height(),float(layer.x)/layer.Width(),
             float(layer.y)/layer.Height(),float(layer.x+layer.viewport_width)/layer.Width()};
         DrawSingleScreen(2,top.left,top.top,top.GetWidth(),top.GetHeight(),
-                         Layout::DisplayOrientation::Landscape,1.f);
+                         Layout::DisplayOrientation::Landscape,1.f,pipeline);
     }
     screen_infos[2].texcoords=saved_coords;
     // Restore native screen bindings before bottom-screen/UI composition.
@@ -1148,6 +1730,7 @@ void RendererVulkan::DrawTopScreen(const Layout::FramebufferLayout& layout,
 
     const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
                                                : Layout::DisplayOrientation::Portrait;
+    draw_info.layer = 0;
     switch (layout.render_3d_mode) {
     case Settings::StereoRenderOption::Off: {
         const int eye = static_cast<int>(Settings::values.mono_render_option.GetValue());
@@ -1205,6 +1788,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
     const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
                                                : Layout::DisplayOrientation::Portrait;
 
+    draw_info.layer = 0;
     switch (layout.render_3d_mode) {
     case Settings::StereoRenderOption::Off: {
         DrawSingleScreen(2, bottom_screen_left, bottom_screen_top, bottom_screen_width,
@@ -1251,6 +1835,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
 
 void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& source_layout,
                                  bool flipped) {
+    drawn_frame = frame;
     auto layout=source_layout;
 #ifdef ENABLE_MM3D_PRESENTATION
     // Private replay attachments become shader inputs only at composition.
@@ -1290,30 +1875,46 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         clear_color.float32[2] = Settings::values.bg_blue.GetValue();
     }
     if (settings.shader_update_requested.exchange(false)) {
-        ReloadPipeline(layout.render_3d_mode);
+        LoadCustomShaders();
+        LoadShaderPreset();
+    }
+    // (For each window: the second display may show another 3D mode)
+    current_pipeline = PipelineFor(layout.render_3d_mode);
+    draw_info.reverse_interlaced =
+        layout.render_3d_mode == Settings::StereoRenderOption::ReverseInterlaced;
+
+    std::optional<std::array<ScreenInfo, 3>> before_presets;
+    if (preset_runner->Active() && layout.render_3d_mode == Settings::StereoRenderOption::Off) {
+        before_presets = screen_infos;
+        current_pipeline = 0;
+        RunShaderPresets(*frame, layout);
     }
 
-    PrepareDraw(frame, layout);
+    // (Before PrepareDraw, which asks whether a screen is shown smaller than its image)
+    output_scale = std::sqrt(static_cast<float>(frame->width) * static_cast<float>(frame->height) /
+                             std::max(static_cast<float>(layout.width) *
+                                          static_cast<float>(layout.height),
+                                      1.0f));
+    auto uncovered = UncoveredParts(*frame, layout);
+    const bool clear = !uncovered.has_value();
+    PrepareDraw(frame, layout, clear,
+                std::move(uncovered).value_or(std::vector<vk::ClearRect>{}));
 
     const auto& top_screen = layout.top_screen;
     const auto& bottom_screen = layout.bottom_screen;
-    draw_info.modelview = MakeOrthographicMatrix(layout.width, layout.height);
-
-    draw_info.layer = 0;
+    draw_info.modelview = MakeOrthographicMatrix(layout.width, layout.height, frame_rotation);
 
     // Apply the initial default opacity value; Needed to avoid flickering
     ApplySecondLayerOpacity(1.0f);
 
     if (!Settings::values.swap_screen.GetValue()) {
         DrawTopScreen(layout, top_screen);
-        draw_info.layer = 0;
         if (layout.bottom_opacity < 1) {
             ApplySecondLayerOpacity(layout.bottom_opacity);
         }
         DrawBottomScreen(layout, bottom_screen);
     } else {
         DrawBottomScreen(layout, bottom_screen);
-        draw_info.layer = 0;
         if (layout.top_opacity < 1) {
             ApplySecondLayerOpacity(layout.top_opacity);
         }
@@ -1379,8 +1980,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         for (u32 i = 0; i < 3; ++i)
             update_queue.AddImageSampler(set, 0, i, prompt->View(), present_samplers[0]);
         const auto composite_pipeline = id=="@camera_midpoint" ? midpoint_pipeline : prompt_pipeline;
-        scheduler.Record([this, set, composite_pipeline](vk::CommandBuffer cmd) {
-            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, composite_pipeline);
+        scheduler.Record([this, set](vk::CommandBuffer cmd) {
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *present_pipeline_layout, 0, set, {});
         });
         const auto saved_coords = screen_infos[2].texcoords;
@@ -1452,7 +2052,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         scheduler.Record([crop_scissor](vk::CommandBuffer cmd) { cmd.setScissor(0, crop_scissor); });
         const float panel_opacity = camera_layer ? 1.f : minimap ? MM3D::Minimap::opacity.load() : MM3D::Profiles::FadeOpacity(profile);
         DrawSingleScreen(2, x, y, width, height, Layout::DisplayOrientation::Landscape,
-                         panel_opacity);
+                         panel_opacity, composite_pipeline);
         scheduler.Record([layout](vk::CommandBuffer cmd) {
             cmd.setScissor(0, vk::Rect2D{{0, 0}, {layout.width, layout.height}});
         });
@@ -1462,7 +2062,121 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
 #endif
     DrawCursor(layout);
 
-    scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
+    scheduler.Record(
+        [this, frame = drawn_frame, kind = isSecondaryWindow ? 1 : 0](vk::CommandBuffer cmdbuf) {
+            if (!frame->framebuffer) {
+                return;
+            }
+            cmdbuf.endRenderPass();
+            draw_meter.End(cmdbuf, kind);
+        });
+
+    if (before_presets) {
+        // (The game's images again, for the next window and frame)
+        screen_infos = *before_presets;
+        preset_runner->EndFrame();
+    }
+}
+
+void RendererVulkan::LoadShaderPreset() {
+    const std::string& preset = Settings::values.shader_preset.GetValue();
+    preset_runner->Load(preset.empty() ? std::string{}
+                                       : VideoCore::GetShaderPresetFolder() + preset);
+}
+
+void RendererVulkan::RunShaderPresets(const Frame& frame, const Layout::FramebufferLayout& layout) {
+    // (The presets' passes are render passes of their own)
+    renderpass_cache.EndRendering();
+    const float scale = std::sqrt(
+        static_cast<float>(frame.width) * static_cast<float>(frame.height) /
+        std::max(static_cast<float>(layout.width) * static_cast<float>(layout.height), 1.0f));
+    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                               : Layout::DisplayOrientation::Portrait;
+    // The screens' own images, read by the drawing that turns them upright
+    const auto images = present_heap.Commit();
+    for (u32 index = 0; index < screen_infos.size(); index++) {
+        update_queue.AddImageSampler(images, 0, index, screen_infos[index].image_view,
+                                     present_samplers[1]);
+    }
+    const auto run = [&](u32 preset_screen, u32 screen_id, const Common::Rectangle<u32>& place) {
+        ScreenInfo& info = screen_infos[screen_id];
+        if (!info.image || info.image_width == 0 || info.image_height == 0) {
+            return;
+        }
+        // The screen's own pixels, upright: the image's width lies along the shown screen's
+        // height where the console's image lies on its side (see DrawSingleScreen)
+        const auto& t = info.texcoords;
+        const u32 along_width =
+            static_cast<u32>(std::lround(std::abs(t.top - t.bottom) * info.image_width));
+        const u32 along_height =
+            static_cast<u32>(std::lround(std::abs(t.right - t.left) * info.image_height));
+        const bool portrait = orientation == Layout::DisplayOrientation::Portrait;
+        const u32 source_width = portrait ? along_width : along_height;
+        const u32 source_height = portrait ? along_height : along_width;
+        if (source_width == 0 || source_height == 0) {
+            return;
+        }
+        const ShaderPresetRunner::Target target =
+            preset_runner->Source(preset_screen, source_width, source_height);
+
+        // Drawn as the screen is drawn into the frame, at its own pixels
+        const auto vertices =
+            ScreenVertices(t, 0.f, 0.f, static_cast<float>(source_width),
+                           static_cast<float>(source_height), orientation);
+        const u64 size = sizeof(ScreenRectVertex) * vertices.size();
+        auto [data, offset, invalidate] = vertex_buffer.Map(size, 16);
+        std::memcpy(data, vertices.data(), size);
+        vertex_buffer.Commit(size);
+        PresentUniformData info_upright{};
+        info_upright.modelview = MakeOrthographicMatrix(source_width, source_height);
+        info_upright.screen_id_l = static_cast<int>(screen_id);
+        info_upright.screen_id_r = static_cast<int>(screen_id);
+        scheduler.Record([this, target, images, offset = offset, info_upright, source_width,
+                          source_height](vk::CommandBuffer cmdbuf) {
+            const vk::Rect2D area{{0, 0}, {source_width, source_height}};
+            cmdbuf.beginRenderPass(
+                vk::RenderPassBeginInfo{
+                    .renderPass = target.render_pass,
+                    .framebuffer = target.framebuffer,
+                    .renderArea = area,
+                },
+                vk::SubpassContents::eInline);
+            cmdbuf.setViewport(0, vk::Viewport{0.f, 0.f, static_cast<float>(source_width),
+                                               static_cast<float>(source_height), 0.f, 1.f});
+            cmdbuf.setScissor(0, area);
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, opaque_present_pipelines[0]);
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *present_pipeline_layout,
+                                      0, images, {});
+            cmdbuf.pushConstants(*present_pipeline_layout,
+                                 vk::ShaderStageFlagBits::eFragment |
+                                     vk::ShaderStageFlagBits::eVertex,
+                                 0, sizeof(info_upright), &info_upright);
+            cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
+            cmdbuf.draw(4, 1, static_cast<u32>(offset) / sizeof(ScreenRectVertex), 0);
+            cmdbuf.endRenderPass();
+        });
+
+        // Then the preset, at the size the screen is shown at
+        const u32 width = static_cast<u32>(std::lround(place.GetWidth() * scale));
+        const u32 height = static_cast<u32>(std::lround(place.GetHeight() * scale));
+        const vk::ImageView view = preset_runner->Run(preset_screen, width, height);
+        if (!view) {
+            return;
+        }
+        info.image_view = view;
+        info.image_width = width;
+        info.image_height = height;
+        info.texcoords = {0.f, 0.f, 1.f, 1.f};
+        info.image = vk::Image{};
+        info.upright = true;
+    };
+    if (layout.top_screen_enabled) {
+        run(0, static_cast<u32>(Settings::values.mono_render_option.GetValue()),
+            layout.top_screen);
+    }
+    if (layout.bottom_screen_enabled) {
+        run(1, 2, layout.bottom_screen);
+    }
 }
 
 void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
@@ -1502,7 +2216,7 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
 
     // 12 vertices = 4 triangles (2 for vertical bar, 2 for horizontal bar)
     // clang-format off
-    const float vertices[] = {
+    float vertices[] = {
         // Vertical bar
         vl, vt,  vr, vt,  vr, vb,
         vl, vt,  vr, vb,  vl, vb,
@@ -1511,13 +2225,32 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
         hl, ht,  hr, hb,  hl, hb,
     };
     // clang-format on
+    // Turned with the frame, see MakeOrthographicMatrix
+    for (std::size_t i = 0; i + 1 < std::size(vertices); i += 2) {
+        const float x = vertices[i];
+        const float y = vertices[i + 1];
+        if (frame_rotation == 90) {
+            vertices[i] = -y;
+            vertices[i + 1] = x;
+        } else if (frame_rotation == 180) {
+            vertices[i] = -x;
+            vertices[i + 1] = -y;
+        } else if (frame_rotation == 270) {
+            vertices[i] = y;
+            vertices[i + 1] = -x;
+        }
+    }
 
     const u64 size = sizeof(vertices);
     auto [data, offset, invalidate] = vertex_buffer.Map(size, 16);
     std::memcpy(data, vertices, size);
     vertex_buffer.Commit(size);
 
-    scheduler.Record([this, offset = offset, pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, offset = offset, frame = drawn_frame,
+                      pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
         const u32 first_vertex = static_cast<u32>(offset) / (sizeof(float) * 2);
@@ -1526,6 +2259,57 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
 }
 
 void RendererVulkan::SwapBuffers() {
+    composing_vblank = current_frame;
+    Compose();
+    EndFrame();
+}
+
+void RendererVulkan::ComposeFrame(u64 vblank) {
+    composing_vblank = vblank;
+    Compose();
+    EndGpuFrame();
+}
+
+void RendererVulkan::UpdateWideFactor(const Layout::FramebufferLayout& main_layout) {
+    f32 wide_factor = 1.f;
+    // Where the top screen is shown: in the main window, or on the second display alone. (With
+    // both showing it, each in another shape, the one picture there is is drawn for the main one.)
+    const Layout::FramebufferLayout* shown = nullptr;
+    if (Layout::IsTopScreenWide()) {
+        if (main_layout.top_screen_enabled) {
+            shown = &main_layout;
+        } else if (secondary_window && secondaryWindowEnabled &&
+                   secondary_window->GetFramebufferLayout().top_screen_enabled) {
+            shown = &secondary_window->GetFramebufferLayout();
+        }
+    }
+    if (shown) {
+        const f32 width = static_cast<f32>(shown->top_screen.GetWidth());
+        const f32 height = static_cast<f32>(shown->top_screen.GetHeight());
+        if (width >= 1.f && height >= 1.f) {
+            const f32 shape = shown->is_rotated ? width / height : height / width;
+            const f32 wanted = (5.f / 3.f) / shape;
+            // (Not for a difference a rounded layout makes)
+            if (std::abs(wanted - 1.f) >= 0.004f) {
+                wide_factor = std::clamp(wanted, 0.5f, 1.5f);
+            }
+        }
+    }
+    rasterizer.SetWideFactor(wide_factor);
+    if (wide_factor != last_wide_factor) {
+        last_wide_factor = wide_factor;
+        const Layout::FramebufferLayout& where = shown ? *shown : main_layout;
+        LOG_INFO(Render_Vulkan,
+                 "Top screen at {}x{} of a {} of {}x{}, bottom screen at {}x{}: the picture is "
+                 "drawn for that shape with the factor {:.4f}",
+                 where.top_screen.GetWidth(), where.top_screen.GetHeight(),
+                 &where == &main_layout ? "main window" : "second display", where.width,
+                 where.height, where.bottom_screen.GetWidth(), where.bottom_screen.GetHeight(),
+                 wide_factor);
+    }
+}
+
+void RendererVulkan::Compose() {
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifdef ENABLE_MM3D_PRESENTATION
@@ -1575,37 +2359,60 @@ void RendererVulkan::SwapBuffers() {
             MM3D::Widescreen::enabled.load(), MM3D::Widescreen::supported_layout.load(), secondaryWindowEnabled);
     }
 #endif
-    PrepareRendertarget();
-    RenderScreenshot();
-    isSecondaryWindow = false;
-    RenderToWindow(main_present_window, layout, false);
+    UpdateWideFactor(layout);
+    // The image of the last VBlank again would be composed and queued a second time for
+    // nothing, and in the queue it gets in the way of the images that differ: it delays the
+    // next one or takes the place of the one before.
+    const bool present_image = ShouldPresentImage()
+#ifdef ENABLE_MM3D_PRESENTATION
+        || MM3D::CameraMidpoint::present_60.load()
+#endif
+        ;
+    if (present_image) {
+        PrepareRendertarget();
+        RenderScreenshot();
+        if (main_present_window.DrawsIntoSwapchain()) {
+            // What was drawn for the game is not to wait for an image of the display's
+            renderpass_cache.EndRendering();
+            scheduler.Flush();
+        }
+        isSecondaryWindow = false;
+        RenderToWindow(main_present_window, layout, false);
+    }
 #ifndef ANDROID
     if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
         ASSERT(secondary_window);
-        const auto& secondary_layout = secondary_window->GetFramebufferLayout();
-        if (!secondary_present_window_ptr) {
-            secondary_present_window_ptr = std::make_unique<PresentWindow>(
-                *secondary_window, instance, scheduler, IsLowRefreshRate());
+        if (present_image) {
+            const auto& secondary_layout = secondary_window->GetFramebufferLayout();
+            if (!secondary_present_window_ptr) {
+                secondary_present_window_ptr = std::make_unique<PresentWindow>(
+                    *secondary_window, instance, scheduler, IsLowRefreshRate());
+            }
+            isSecondaryWindow = true;
+            RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
         }
-        isSecondaryWindow = true;
-        RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
         secondary_window->PollEvents();
     }
 #endif
 
 #ifdef ANDROID
     if (secondaryWindowEnabled) {
-        const auto& secondary_layout = secondary_window->GetFramebufferLayout();
-        if (!secondary_present_window_ptr) {
-            secondary_present_window_ptr = std::make_unique<PresentWindow>(
-                *secondary_window, instance, scheduler, IsLowRefreshRate());
+        if (present_image) {
+            const auto& secondary_layout = secondary_window->GetFramebufferLayout();
+            if (!secondary_present_window_ptr) {
+                secondary_present_window_ptr = std::make_unique<PresentWindow>(
+                    *secondary_window, instance, scheduler, IsLowRefreshRate());
+            }
+            isSecondaryWindow = true;
+            RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
         }
-        isSecondaryWindow = true;
-        RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
         secondary_window->PollEvents();
     }
 #endif
-    if (!screenRendered) {
+    if (!present_image) {
+        // Nothing to show, but the GPU can start on what was drawn so far
+        scheduler.Flush();
+    } else if (!screenRendered) {
 #ifdef ENABLE_MM3D_PRESENTATION
         // Native fallback can skip a duplicate while the previous interpolated
         // scene is still executing. Draining it here serializes emulation with
@@ -1620,9 +2427,291 @@ void RendererVulkan::SwapBuffers() {
         }
     }
 
+    // Where the window can tell when images reach the display, it keeps VBlanks in step with
+    // the refreshes of that display
+    system.frame_limiter.SetPacingScale(main_present_window.SpeedScale());
+
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
-    EndFrame();
+    ReportGpuTime();
+}
+
+namespace {
+
+/// What the system says of the GPU's clock, where an app may read it
+std::string GpuClockText() {
+    const auto read = [](const char* path) -> std::string {
+        std::FILE* const file = std::fopen(path, "r");
+        if (!file) {
+            return {};
+        }
+        char line[64]{};
+        const bool got = std::fgets(line, sizeof(line), file) != nullptr;
+        std::fclose(file);
+        std::string text = got ? line : "";
+        while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) {
+            text.pop_back();
+        }
+        return text;
+    };
+    std::string now = read("/sys/class/kgsl/kgsl-3d0/gpuclk");
+    if (now.empty()) {
+        now = read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
+    }
+    if (now.empty()) {
+        return {};
+    }
+    const std::string most = read("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+    return fmt::format(" (GPU clock {} of {} Hz)", now, most.empty() ? "?" : most);
+}
+
+} // Anonymous namespace
+
+void RendererVulkan::ReportGpuTime() {
+    const auto add = [](GpuSpanMeter::Sum& to, const GpuSpanMeter::Sum& sum) {
+        to.time += sum.time;
+        to.spans += sum.spans;
+    };
+    const auto draws = draw_meter.Take();
+    add(reported_draws[0], draws[0]);
+    add(reported_draws[1], draws[1]);
+    add(reported_copies[0], main_present_window.TakeCopyTime());
+    if (secondary_present_window_ptr) {
+        add(reported_copies[1], secondary_present_window_ptr->TakeCopyTime());
+    }
+
+    {
+        const auto counts = rasterizer.TakeSwitchCounts();
+        report_switches.draws += counts.draws;
+        report_switches.switches += counts.switches;
+        report_switches.same_shaders += counts.same_shaders;
+        report_switches.new_fragment += counts.new_fragment;
+        report_switches.new_vertex += counts.new_vertex;
+        report_switches.both_new += counts.both_new;
+        for (std::size_t i = 0; i < counts.state_differs.size(); i++) {
+            report_switches.state_differs[i] += counts.state_differs[i];
+        }
+        const auto changes = rasterizer.TakeFragmentShaderChanges();
+        report_fs_changes.changes += changes.changes;
+        for (u32 i = 0; i < changes.differs.size(); i++) {
+            report_fs_changes.differs[i] += changes.differs[i];
+            report_fs_changes.only[i] += changes.only[i];
+        }
+        const auto lookups = rasterizer.TakeLightingLookups();
+        report_lookups.lit_draws += lookups.lit_draws;
+        report_lookups.lit_pixels += lookups.lit_pixels;
+        report_lookups.lookups += lookups.lookups;
+        report_lookups.flat += lookups.flat;
+        report_lookups.needless += lookups.needless;
+        report_lookups.repeated += lookups.repeated;
+        for (std::size_t i = 0; i < lookups.by_pieces.size(); i++) {
+            report_lookups.by_pieces[i] += lookups.by_pieces[i];
+        }
+        for (std::size_t i = 0; i < lookups.by_table.size(); i++) {
+            report_lookups.by_table[i] += lookups.by_table[i];
+            report_lookups.flat_by_table[i] += lookups.flat_by_table[i];
+            report_lookups.by_input[i] += lookups.by_input[i];
+        }
+    }
+    for (const GpuPassMeter::Sum& sum : renderpass_cache.TakePassTimes()) {
+        // (Where depth is drawn first goes by these, see RasterizerVulkan::DepthFirst)
+        rasterizer.NotePassTime(sum);
+        const auto same = std::ranges::find_if(reported_passes, [&](const auto& one) {
+            return one.target.framebuffer == sum.target.framebuffer &&
+                   one.target.loads == sum.target.loads && one.target.width == sum.target.width &&
+                   one.target.height == sum.target.height;
+        });
+        if (same == reported_passes.end()) {
+            reported_passes.push_back(sum);
+            continue;
+        }
+        same->time += sum.time;
+        same->passes += sum.passes;
+        same->draws += sum.draws;
+        same->fragments += sum.fragments;
+    }
+
+    static constexpr u32 REPORT_VBLANKS = 300;
+    const auto now = std::chrono::steady_clock::now();
+    if (report_start == std::chrono::steady_clock::time_point{}) {
+        report_start = now;
+    }
+    if (++report_vblanks < REPORT_VBLANKS) {
+        return;
+    }
+    const auto ms = [](std::chrono::nanoseconds time) {
+        return std::chrono::duration<double, std::milli>(time).count();
+    };
+    const auto per_span = [&](const GpuSpanMeter::Sum& sum) {
+        return sum.spans == 0 ? 0.0 : ms(sum.time) / sum.spans;
+    };
+    const double wall = ms(now - report_start);
+    const auto window_text = [&](PresentWindow& window, const GpuSpanMeter::Sum& draw,
+                                 const GpuSpanMeter::Sum& copy) {
+        const vk::Extent2D extent = window.Extent();
+        std::string text = fmt::format("{} frames of {}x{} drawn in {:.2f} ms each", draw.spans,
+                                       extent.width, extent.height, per_span(draw));
+        if (copy.spans != 0) {
+            text += fmt::format(" and copied in {:.2f} ms", per_span(copy));
+        }
+        if (const auto [late, waited] = window.TakeLateImages(); late != 0) {
+            text += fmt::format(", {} of them with the display's image waited for on the render "
+                                "thread, {:.2f} ms each",
+                                late, ms(waited) / late);
+        }
+        return text;
+    };
+    std::string second;
+    if (secondary_present_window_ptr && secondaryWindowEnabled) {
+        second = "; second window: " + window_text(*secondary_present_window_ptr,
+                                                   reported_draws[1], reported_copies[1]);
+    }
+    LOG_INFO(Render_Vulkan,
+             "Host GPU, the last {} VBlanks in {:.1f} s: at work {:.0f}% of the time, {:.2f} ms a "
+             "VBlank, without the copies; main window: {}{}; scale {}x, upscaling {} at {}%",
+             REPORT_VBLANKS, wall / 1000.0, 100.0 * ms(reported_busy) / wall,
+             ms(reported_busy) / REPORT_VBLANKS,
+             window_text(main_present_window, reported_draws[0], reported_copies[0]), second,
+             GetResolutionScaleFactor().Factor(),
+             static_cast<u32>(Settings::values.screen_upscaling.GetValue()),
+             Settings::values.screen_upscaling_sharpness.GetValue());
+    if (const auto& counts = report_switches; counts.draws != 0) {
+        const auto per = [](u32 value) { return static_cast<double>(value) / REPORT_VBLANKS; };
+        LOG_INFO(
+            Render_Vulkan,
+            "Pipelines, a VBlank: {:.1f} draws, {:.1f} switches; of the switches {:.1f} with "
+            "the same shaders (state differing: blending {:.1f}, attachments {:.1f}, vertex "
+            "layout {:.1f}, rasterization {:.1f}, depth and stencil {:.1f}), {:.1f} with a new "
+            "fragment shader only, {:.1f} a new vertex shader only, {:.1f} both new",
+            per(counts.draws), per(counts.switches), per(counts.same_shaders),
+            per(counts.state_differs[0]), per(counts.state_differs[1]),
+            per(counts.state_differs[2]), per(counts.state_differs[3]),
+            per(counts.state_differs[4]), per(counts.new_fragment), per(counts.new_vertex),
+            per(counts.both_new));
+    }
+    report_switches = {};
+    if (const auto& changes = report_fs_changes; changes.changes != 0) {
+        static constexpr std::array<std::string_view, 11> parts{
+            "framebuffer", "texture bits",   "single level", "rows from top",
+            "border/wrap", "combiner",       "lighting",     "lights",
+            "light zeros", "proctex",        "hardware lod"};
+        std::string text;
+        for (u32 i = 0; i < parts.size(); i++) {
+            if (changes.differs[i] != 0) {
+                text += fmt::format(" {} {:.1f} ({:.1f} alone)", parts[i],
+                                    static_cast<double>(changes.differs[i]) / REPORT_VBLANKS,
+                                    static_cast<double>(changes.only[i]) / REPORT_VBLANKS);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Fragment shader changes, a VBlank: {:.1f}; parts that differ:{}",
+                 static_cast<double>(changes.changes) / REPORT_VBLANKS, text);
+    }
+    report_fs_changes = {};
+    if (const auto& lookups = report_lookups; lookups.lit_pixels != 0) {
+        // Lookups a pixel of the lit draws, over all their rectangles
+        const auto per_pixel = [&](u64 value) {
+            return static_cast<double>(value) / static_cast<double>(lookups.lit_pixels);
+        };
+        static constexpr std::array<std::string_view, 8> names{"D0", "D1", "SP", "FR",
+                                                               "RB", "RG", "RR", "DA"};
+        std::string tables;
+        for (std::size_t i = 0; i < names.size(); i++) {
+            if (lookups.by_table[i] != 0) {
+                tables += fmt::format(" {} {:.2f} ({:.2f} flat)", names[i],
+                                      per_pixel(lookups.by_table[i]),
+                                      per_pixel(lookups.flat_by_table[i]));
+            }
+        }
+        static constexpr std::array<std::string_view, 8> inputs{"NH", "VH", "NV", "LN",
+                                                                "SP", "CP", "?",  "distance"};
+        std::string by_input;
+        for (std::size_t i = 0; i < inputs.size(); i++) {
+            if (lookups.by_input[i] != 0) {
+                by_input += fmt::format(" {} {:.2f}", inputs[i], per_pixel(lookups.by_input[i]));
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Lighting lookups: {:.1f} lit draws a VBlank, {:.1f} Mpixels; a pixel {:.2f} "
+                 "lookups, {:.2f} of them into flat tables, {:.2f} needless (a flat zero), "
+                 "{:.2f} repeats of one for an earlier light;{}; by input:{}; into tables of one "
+                 "straight piece {:.2f}, of two {:.2f}, of three {:.2f}, curves {:.2f}",
+                 static_cast<double>(lookups.lit_draws) / REPORT_VBLANKS,
+                 static_cast<double>(lookups.lit_pixels) / REPORT_VBLANKS / 1e6,
+                 per_pixel(lookups.lookups), per_pixel(lookups.flat), per_pixel(lookups.needless),
+                 per_pixel(lookups.repeated), tables, by_input, per_pixel(lookups.by_pieces[1]),
+                 per_pixel(lookups.by_pieces[2]), per_pixel(lookups.by_pieces[3]),
+                 per_pixel(lookups.by_pieces[0]));
+    }
+    report_lookups = {};
+    std::vector<GpuPassMeter::Sum> passes = std::move(reported_passes);
+    reported_passes.clear();
+    std::ranges::sort(passes, [](const auto& a, const auto& b) { return a.time > b.time; });
+    if (!passes.empty()) {
+        std::chrono::nanoseconds whole{};
+        u32 count = 0;
+        std::string text;
+        for (const GpuPassMeter::Sum& sum : passes) {
+            whole += sum.time;
+            count += sum.passes;
+        }
+        for (std::size_t i = 0; i < std::min<std::size_t>(passes.size(), 9); i++) {
+            const GpuPassMeter::Sum& sum = passes[i];
+            text +=
+                fmt::format("{} {:X} {}x{} formats {}/{}{}{}{}: {:.2f} passes of {:.0f} draws, "
+                            "{:.2f} ms",
+                            i == 0 ? "" : ";", sum.target.framebuffer & 0xFFFFF, sum.target.width,
+                            sum.target.height, sum.target.color, sum.target.depth,
+                            (sum.target.loads & 1) != 0 ? " loads colour" : "",
+                            (sum.target.loads & 2) != 0 ? " loads depth" : "",
+                            (sum.target.loads & 4) != 0 ? " stores depth" : "",
+                            static_cast<double>(sum.passes) / REPORT_VBLANKS,
+                            sum.passes != 0 ? static_cast<double>(sum.draws) / sum.passes : 0.0,
+                            ms(sum.time) / REPORT_VBLANKS);
+            if (sum.fragments != 0 && sum.passes != 0) {
+                // (Measuring builds, hitches tracked: how often a pixel of the area is shaded
+                // in a pass, the work a pass with the depth laid down first could leave out)
+                text +=
+                    fmt::format(", a pixel shaded {:.2f} times a pass",
+                                static_cast<double>(sum.fragments) / sum.passes /
+                                    (static_cast<double>(sum.target.width) * sum.target.height));
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Render passes, a VBlank: {:.1f} in {:.2f} ms{}, into {} targets:{}",
+                 static_cast<double>(count) / REPORT_VBLANKS, ms(whole) / REPORT_VBLANKS,
+                 GpuClockText(), passes.size(), text);
+    }
+    report_vblanks = 0;
+    report_start = now;
+    reported_busy = {};
+    reported_draws = {};
+    reported_copies = {};
+}
+
+bool RendererVulkan::AlwaysLimitsFramesAheadOfGpu() const {
+#ifdef HAVE_LIBRETRO
+    return false;
+#else
+    // The emulation no longer waits for the render thread at every VBlank, which used to hold
+    // it back (and held the GPU up with it). It may be one game frame ahead of what the GPU
+    // has finished: the GPU then always has the next frame to go on with, and what is on
+    // screen is no older than it has to be.
+    return true;
+#endif
+}
+
+std::optional<std::chrono::nanoseconds> RendererVulkan::TakeGpuTime(bool wanted) {
+    // (Always measured, for the log)
+    const auto busy = scheduler.TakeGpuTime(true);
+    reported_busy += busy.value_or(std::chrono::nanoseconds{});
+    return wanted ? busy : std::nullopt;
+}
+
+void RendererVulkan::LimitFramesAheadOfGpu() {
+    if (previous_game_frame_tick != 0) {
+        scheduler.Wait(previous_game_frame_tick);
+    }
+    previous_game_frame_tick = scheduler.CurrentTick() - 1;
 }
 
 void RendererVulkan::RenderScreenshot() {

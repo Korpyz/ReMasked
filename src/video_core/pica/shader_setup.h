@@ -1,10 +1,12 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
 #include <optional>
+#include <unordered_map>
+#include <boost/container/static_vector.hpp>
 #include "common/vector_math.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica_types.h"
@@ -94,6 +96,50 @@ public:
 
     void DoProgramCodeFixup();
 
+    /// Bool uniforms that a host shader can treat as constants: bit i of mask says that bool
+    /// uniform i has the value in bit i of values whenever the shader is used.
+    struct BoolSpecialization {
+        u16 mask;
+        u16 values;
+    };
+
+    /**
+     * Returns the bool uniforms that a host shader translated from the current program, run
+     * from `entry`, should have compiled in, given the current value of all bool uniforms.
+     *
+     * Programs test bool uniforms to select code paths (CALLU, IFU, JMPU), typically with one
+     * set of values per material. A host shader that knows the values only contains the paths
+     * taken, which host shader compilers deal with far better than with a translation of every
+     * path in the program. The price is one host shader per set of values, so only a limited
+     * number of sets is specialized per program. Draws with other values get an empty mask.
+     * Only the bools tested where a run from `entry` can come count (see GetReached).
+     */
+    BoolSpecialization GetBoolSpecialization(u16 bool_uniforms, u32 entry);
+
+    /// What a run of the current program from one entry point can come to
+    struct Reached {
+        /// Of the instructions, each with where it lies
+        u64 code_hash;
+        /// Of the operand descriptors those instructions name, in the instructions' order
+        u64 swizzle_hash;
+        /// The bool uniforms tested on the way
+        u16 tested_bools;
+    };
+
+    /**
+     * What a run of the current program from `entry` can come to: the instructions on every
+     * path from there (both ways at each test, whatever the uniforms hold), the operand
+     * descriptors they name and the bool uniforms they test. What a host shader translated
+     * from the program is made of, and so what tells two such shaders apart.
+     *
+     * The whole of the code and descriptor memory does not: it keeps what earlier programs
+     * left behind a shorter one loaded over them, and a game that loads a program for each
+     * material ends up with the same program in memory that differs from draw to draw past
+     * its end (Fire Emblem Echoes: Shadows of Valentia: 185 states of the memory in ten
+     * seconds of a battle for 25 programs as far as they are run).
+     */
+    Reached GetReached(u32 entry);
+
     inline void UpdateProgramCode(size_t offset, u32 value) {
         u32& inst = program_code[offset];
         u32 old = inst;
@@ -169,6 +215,8 @@ public:
     u32 entry_point{};
     const void* cached_shader{};
     bool uniforms_dirty = true;
+    /// Counts the changes of float uniforms, for what is worked out from their values
+    u32 uniforms_epoch = 1;
 
     // bool requires_fixup = false;
     // bool has_fixup = false;
@@ -182,6 +230,17 @@ private:
     u32 biggest_swizzle_size = 0;
     u64 program_code_hash{0};
     u64 swizzle_data_hash{0};
+
+    /// Most sets of bool uniform values that host shaders are specialized for, per program
+    static constexpr std::size_t MAX_BOOL_SPECIALIZATIONS = 32;
+
+    // Derived from the program code, and therefore not part of the serialized state: what was
+    // found reachable, by the state of the memory and the entry point, and the sets of bool
+    // uniform values host shaders are specialized for, by what is reachable.
+    static constexpr std::size_t MAX_KEPT = 1024;
+    std::unordered_map<u64, Reached> reached_programs;
+    std::unordered_map<u64, boost::container::static_vector<u16, MAX_BOOL_SPECIALIZATIONS>>
+        specialized_bools;
 
     // ProgramCode program_code_fixup{};
     // bool program_code_pending_fixup{true};
@@ -206,6 +265,7 @@ private:
         // ar & has_fixup;
         if (Archive::is_loading::value) {
             uniforms_dirty = true;
+            uniforms_epoch++;
         }
     }
 };

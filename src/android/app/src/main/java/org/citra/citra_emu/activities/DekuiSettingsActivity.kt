@@ -68,6 +68,43 @@ class DekuiSettingsActivity : AppCompatActivity() {
             render()
         }
     }
+    private val driverPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) changeDriver {
+            GpuDriverHelper.activatePackage(uri)
+        }
+    }
+
+    private fun changeDriver(action: () -> Unit) {
+        val dialog = android.app.AlertDialog.Builder(this).setMessage("Updating Vulkan driver…")
+            .setCancelable(false).show()
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+            } catch (e: Exception) {
+                error(e)
+            } finally {
+                dialog.dismiss()
+                if (!isFinishing && !isDestroyed) render()
+            }
+        }
+    }
+
+    private fun driverSetting() {
+        if (!GpuDriverHelper.supportsCustomDriverLoading()) return
+        val active = GpuDriverHelper.customDriverData.name ?: "System driver"
+        menu.add(menu.choiceRow("Vulkan driver", active) {
+            if (inGame) {
+                Toast.makeText(this, "Change the Vulkan driver from startup Settings.", Toast.LENGTH_LONG).show()
+            } else {
+                openOptions("Vulkan driver", listOf("System driver", "Choose driver ZIP…"),
+                    if (active == "System driver") 0 else -1) { index ->
+                    if (index == 0) changeDriver { GpuDriverHelper.installDefaultDriver() }
+                    else driverPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                }
+            }
+        })
+    }
+
     private val modRomPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri->
         if(uri!=null)runCatching { DekuiAdultLinkSetup.selectRom(this,uri);render() }.onFailure { error(it) }
     }
@@ -565,6 +602,28 @@ class DekuiSettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun prepareHighRefresh() {
+        val dialog = android.app.AlertDialog.Builder(this).setMessage("Preparing 120 FPS…")
+            .setCancelable(false).show()
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { ReMaskedHighRefresh.prepare(DekuiStorage.root(this@DekuiSettingsActivity)) }
+                if (update(ReMaskedHighRefresh.setting to true, "interpolation_60fps" to false)) {
+                    BooleanSetting.HW_SHADER.boolean = true
+                    BooleanSetting.VSYNC.boolean = true
+                    save(BooleanSetting.HW_SHADER, BooleanSetting.VSYNC)
+                }
+            } catch (e: java.io.IOException) {
+                error(IllegalStateException("Could not download the RF timing patch. Check your connection and try again.", e))
+            } catch (e: IllegalStateException) {
+                error(e)
+            } finally {
+                dialog.dismiss()
+                if (!isDestroyed && !isFinishing) render()
+            }
+        }
+    }
+
     private fun graphics() {
         if (BooleanSetting.CUSTOM_TEXTURES.boolean && !DekuiTextureStorage.readable()) {
             val warning = menu.text(getString(R.string.remasked_texture_folder_unavailable))
@@ -597,12 +656,36 @@ class DekuiSettingsActivity : AppCompatActivity() {
             }
         }
         section("Rendering")
+        driverSetting()
         val data = store.read()
         val interpolation = data.optBoolean("interpolation_60fps", true)
-        val frameRate = if (!interpolation) 0 else if (data.optBoolean("interpolation_cpu_vertices", true)) 1 else 2
-        choice("Frame rate", listOf("Original 30 FPS", "60 FPS CPU interpolation", "60 FPS GPU interpolation"), frameRate) { index ->
-            update("interpolation_60fps" to (index!=0),"interpolation_cpu_vertices" to (index!=2))
-            if(index!=0) { BooleanSetting.VSYNC.boolean=true;BooleanSetting.HW_SHADER.boolean=index==2;save(BooleanSetting.VSYNC);save(BooleanSetting.HW_SHADER) }
+        val native120 = data.optBoolean(ReMaskedHighRefresh.setting, false)
+        val frameRate = when {
+            native120 -> 3
+            !interpolation -> 0
+            data.optBoolean("interpolation_cpu_vertices", true) -> 1
+            else -> 2
+        }
+        val modes = mutableListOf("Original 30 FPS", "60 FPS CPU interpolation", "60 FPS GPU interpolation")
+        val supports120 = !DekuiStorage.isEuropean(this) && ReMaskedHighRefresh.displayMode(this) != null
+        if (native120 || supports120) modes.add("120 FPS (experimental)")
+        choice("Frame rate", modes, frameRate) { index ->
+            if (inGame && (native120 || index == 3)) {
+                Toast.makeText(this, "Change 120 FPS from startup Settings.", Toast.LENGTH_LONG).show()
+            } else if (index == 3) {
+                prepareHighRefresh()
+            } else {
+                update(ReMaskedHighRefresh.setting to false, "interpolation_60fps" to (index != 0),
+                    "interpolation_cpu_vertices" to (index != 2))
+                if (index != 0) {
+                    BooleanSetting.VSYNC.boolean = true
+                    BooleanSetting.HW_SHADER.boolean = index == 2
+                    save(BooleanSetting.VSYNC, BooleanSetting.HW_SHADER)
+                }
+            }
+        }
+        if (supports120 || native120) {
+            note("120 FPS uses Azahar RF’s timing patch for USA Rev 1. Select it at startup. The first use needs internet. Use in-game saves in this mode.")
         }
         val resolutions = (1..9).map { "${it}× · ${400 * it} × ${240 * it}" }
         choice("Internal resolution", resolutions, IntSetting.RESOLUTION_FACTOR.int.coerceIn(1, 9) - 1) {

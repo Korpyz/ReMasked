@@ -1,6 +1,6 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -33,6 +33,11 @@ enum Attributes {
     ATTRIBUTE_TEXCOORD0_W,
     ATTRIBUTE_NORMQUAT,
     ATTRIBUTE_VIEW,
+    /// An output of the vertex stage only (no vertex attribute): the PICA's depth with
+    /// W-buffering at the vertex, z * scale + offset * w. Interpolated with perspective, as
+    /// every output is, it is that depth at the fragment, which the fragment shader would
+    /// otherwise work out from the rasterizer's depth with a division for every fragment.
+    ATTRIBUTE_W_DEPTH,
 };
 
 enum class AttribLoadFlags : u32 {
@@ -100,6 +105,14 @@ struct PicaVSConfigState {
     void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
 
     u8 lighting_disable;
+    /// Made for a top screen shown at another shape than the console's (VSUniformData::wide).
+    /// (In what was a byte of padding, zero in every config kept from before, so those stay as
+    /// good as they were: not among the fields StructHash goes by.)
+    u8 wide_top_screen;
+    /// Bool uniforms with their value compiled into the shader instead of read at run time,
+    /// and those values. See Pica::ShaderSetup::GetBoolSpecialization.
+    u16 bool_uniform_mask;
+    u16 bool_uniform_values;
     u64 program_hash;
     u64 swizzle_hash;
     u32 main_offset;
@@ -130,7 +143,8 @@ struct PicaVSConfigState {
                                    LAYOUT_HASH,
 
                                    // fields
-                                   FIELD_HASH(lighting_disable), FIELD_HASH(program_hash),
+                                   FIELD_HASH(lighting_disable), FIELD_HASH(bool_uniform_mask),
+                                   FIELD_HASH(bool_uniform_values), FIELD_HASH(program_hash),
                                    FIELD_HASH(swizzle_hash), FIELD_HASH(main_offset),
                                    FIELD_HASH(num_outputs), FIELD_HASH(output_map),
                                    FIELD_HASH(used_input_vertex_attributes),

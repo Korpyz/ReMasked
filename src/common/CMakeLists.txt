@@ -17,6 +17,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     bit_field.natvis
     bit_set.h
     bounded_threadsafe_queue.h
+    checked.cpp
+    checked.h
     cityhash.cpp
     cityhash.h
     color.h
@@ -25,8 +27,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     common_precompiled_headers.h
     common_types.h
     construct.h
-    dynamic_library/dynamic_library.cpp
-    dynamic_library/dynamic_library.h
+    dynamic_library.cpp
+    dynamic_library.h
     dynamic_library/ffmpeg.cpp
     dynamic_library/ffmpeg.h
     error.cpp
@@ -41,6 +43,11 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     hacks/hack_list.cpp
     hacks/hack_manager.h
     hacks/hack_manager.cpp
+    data_cache.h
+    diagnostics.cpp
+    diagnostics.h
+    hitch_tracker.cpp
+    hitch_tracker.h
     literals.h
     logging/backend.cpp
     logging/backend.h
@@ -58,6 +65,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     memory_detect.h
     memory_ref.h
     memory_ref.cpp
+    memory_view.cpp
+    memory_view.h
     microprofile.cpp
     microprofile.h
     microprofileui.h
@@ -69,6 +78,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     polyfill_thread.h
     precompiled_headers.h
     quaternion.h
+    resolution_scale.h
     ring_buffer.h
     scm_rev.cpp
     scm_rev.h
@@ -88,6 +98,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     string_util.cpp
     string_util.h
     swap.h
+    tar_file.cpp
+    tar_file.h
     texture.cpp
     texture.h
     thread.cpp
@@ -97,7 +109,10 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     threadsafe_queue.h
     timer.cpp
     timer.h
+    trace_markers.cpp
+    trace_markers.h
     unique_function.h
+    unroll.h
     vector_math.h
     web_util.cpp
     web_util.h
@@ -107,7 +122,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     x64/xbyak_util.h
     zstd_compression.cpp
     zstd_compression.h
-)
+  )
 
 target_include_directories(citra_common PUBLIC ${CMAKE_BINARY_DIR}/src)
 
@@ -138,6 +153,11 @@ if (ANDROID AND NOT ENABLE_LIBRETRO)
   )
 endif()
 
+# ATrace (used by trace_markers.cpp) lives in libandroid
+if (ANDROID AND ENABLE_PROFILING)
+  target_link_libraries(citra_common PRIVATE android)
+endif()
+
 if (MSVC)
   target_compile_options(citra_common PRIVATE
     /W4
@@ -154,8 +174,8 @@ endif()
 
 create_target_directory_groups(citra_common)
 
-target_link_libraries(citra_common PUBLIC fmt library-headers microprofile Boost::boost Boost::serialization Boost::iostreams)
-target_link_libraries(citra_common PRIVATE cryptopp zstd)
+target_link_libraries(citra_common PUBLIC library-headers fmt microprofile Boost::boost Boost::serialization Boost::iostreams)
+target_link_libraries(citra_common PRIVATE cryptopp microtar zstd)
 
 if ("x86_64" IN_LIST ARCHITECTURE)
     target_link_libraries(citra_common PRIVATE xbyak)
@@ -175,4 +195,8 @@ if (BACKTRACE_LIBRARY AND ${CMAKE_SYSTEM_NAME} STREQUAL "Linux" AND CMAKE_CXX_CO
     target_compile_definitions(citra_common PRIVATE CITRA_LINUX_GCC_BACKTRACE)
 endif()
 
-target_link_libraries(citra_common PUBLIC xxHash::xxhash)
+if (USE_SYSTEM_XXHASH)
+    target_link_libraries(citra_common PUBLIC xxhash)
+else()
+    target_link_libraries(citra_common PUBLIC xxHash::xxhash)
+endif()

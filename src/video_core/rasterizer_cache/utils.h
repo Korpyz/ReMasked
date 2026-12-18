@@ -1,6 +1,6 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -52,6 +52,26 @@ struct TextureBlit {
     u32 dst_layer;
     Common::Rectangle<u32> src_rect;
     Common::Rectangle<u32> dst_rect;
+    /// The blit halves a picture the way the console's display transfer does: the pixels that
+    /// fall into one are averaged, not one of them taken
+    bool averages{};
+    /// And what it makes is to hold no more detail than a picture of this many pixels, however
+    /// many pixels its rectangle has (zero: as many as that has). See
+    /// RasterizerCache::AccelerateDisplayTransfer.
+    u32 detail_width{};
+    u32 detail_height{};
+};
+
+/// A conversion between two surfaces that hold the same guest bytes with different layouts
+/// (width, tiled or linear, or format). Pixel indices count guest pixels in memory order.
+struct TextureRelayout {
+    Common::Rectangle<u32> dst_rect; ///< Host rectangle of the destination to go through
+    /// Index of a pixel in the source minus its index in the destination. For a source whose
+    /// pixels are of another size than the destination's: the address of the destination minus
+    /// the address of the source, in bytes.
+    s32 pixel_delta;
+    u32 first_pixel; ///< Range of destination pixel indices to fill
+    u32 end_pixel;
 };
 
 struct BufferTextureCopy {
@@ -97,5 +117,16 @@ void EncodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr en
  */
 void DecodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr end_addr,
                    std::span<u8> source, std::span<u8> dest, bool convert = false);
+
+/**
+ * Puts tiled ETC1 data into the blocks a GPU decodes (ETC2 RGB8, of which ETC1 is a part), in
+ * rows from the top of the picture (see SurfaceBase::keeps_etc_blocks). Half a byte a pixel.
+ *
+ * @param surface_info The rectangle the data is of, whole tiles from its first.
+ * @param source The tiled ETC1 data.
+ * @param dest Where the blocks go, row by row.
+ */
+void TranscodeETC1(const SurfaceParams& surface_info, std::span<const u8> source,
+                   std::span<u8> dest);
 
 } // namespace VideoCore

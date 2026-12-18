@@ -1,8 +1,9 @@
 // Copyright 2017-2025 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -54,11 +55,30 @@ struct Subroutine {
     }
 };
 
+using KnownBools = Pica::ShaderSetup::BoolSpecialization;
+
+/// Returns whether a CALLU calls, an IFU runs its first branch or a JMPU jumps, when that is
+/// known during translation because the bool uniform that the instruction tests is.
+static std::optional<bool> ResolveBoolTest(Instruction instr, KnownBools known_bools) {
+    const OpCode::Id opcode = instr.opcode.Value();
+    if (opcode != OpCode::Id::CALLU && opcode != OpCode::Id::IFU && opcode != OpCode::Id::JMPU) {
+        return std::nullopt;
+    }
+    const u32 bit = 1u << instr.flow_control.bool_uniform_id;
+    if (!(known_bools.mask & bit)) {
+        return std::nullopt;
+    }
+    const bool value = (known_bools.values & bit) != 0;
+    // JMPU jumps on a false uniform when the lowest bit of num_instructions is set.
+    const bool inverted = opcode == OpCode::Id::JMPU && (instr.flow_control.num_instructions & 1);
+    return value != inverted;
+}
+
 /// Analyzes shader code and produces a set of subroutines.
 class ControlFlowAnalyzer {
 public:
-    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset)
-        : program_code(program_code) {
+    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset, KnownBools known_bools)
+        : program_code(program_code), known_bools(known_bools) {
 
         // Recursively finds all subroutines.
         const Subroutine& program_main = AddSubroutine(main_offset, PROGRAM_END);
@@ -72,6 +92,7 @@ public:
 
 private:
     const ProgramCode& program_code;
+    const KnownBools known_bools;
     std::set<Subroutine> subroutines;
     std::map<std::pair<u32, u32>, ExitMethod> exit_method_map;
 
@@ -138,6 +159,13 @@ private:
             }
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
+                if (const auto jumps = ResolveBoolTest(instr, known_bools)) {
+                    if (!*jumps) {
+                        break;
+                    }
+                    labels.insert(instr.flow_control.dest_offset);
+                    return exit_method = Scan(instr.flow_control.dest_offset, end, labels);
+                }
                 labels.insert(instr.flow_control.dest_offset);
                 ExitMethod no_jmp = Scan(offset + 1, end, labels);
                 ExitMethod jmp = Scan(instr.flow_control.dest_offset, end, labels);
@@ -161,15 +189,39 @@ private:
             }
             case OpCode::Id::CALLC:
             case OpCode::Id::CALLU: {
+                const auto calls = ResolveBoolTest(instr, known_bools);
+                if (calls && !*calls) {
+                    break;
+                }
                 auto& call = AddSubroutine(instr.flow_control.dest_offset,
                                            instr.flow_control.dest_offset +
                                                instr.flow_control.num_instructions);
+                if (calls && call.exit_method == ExitMethod::AlwaysEnd) {
+                    return exit_method = ExitMethod::AlwaysEnd;
+                }
                 ExitMethod after_call = Scan(offset + 1, end, labels);
+                if (calls) {
+                    return exit_method = SeriesExit(call.exit_method, after_call);
+                }
                 return exit_method = SeriesExit(
                            ParallelExit(call.exit_method, ExitMethod::AlwaysReturn), after_call);
             }
             case OpCode::Id::IFU:
             case OpCode::Id::IFC: {
+                if (const auto first_branch = ResolveBoolTest(instr, known_bools)) {
+                    const u32 else_offset = instr.flow_control.dest_offset;
+                    const u32 endif_offset = else_offset + instr.flow_control.num_instructions;
+                    ExitMethod branch = ExitMethod::AlwaysReturn;
+                    if (*first_branch) {
+                        branch = AddSubroutine(offset + 1, else_offset).exit_method;
+                    } else if (else_offset != endif_offset) {
+                        branch = AddSubroutine(else_offset, endif_offset).exit_method;
+                    }
+                    if (branch == ExitMethod::AlwaysEnd) {
+                        return exit_method = ExitMethod::AlwaysEnd;
+                    }
+                    return exit_method = SeriesExit(branch, Scan(endif_offset, end, labels));
+                }
                 auto& if_sub = AddSubroutine(offset + 1, instr.flow_control.dest_offset);
                 ExitMethod else_method;
                 if (instr.flow_control.num_instructions != 0) {
@@ -267,10 +319,10 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul)
+                  bool sanitize_mul, KnownBools known_bools)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
+          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), known_bools(known_bools) {
 
         Generate();
     }
@@ -506,15 +558,19 @@ private:
                         dot = fmt::format("dot(vec3({}), vec3({}))", src1, src2);
                     }
                 } else {
+                    // The homogeneous dot product takes its first operand as (x, y, z, 1),
+                    // whatever its fourth component holds. That has nothing to do with how
+                    // multiplications are done: without it a shader that leaves something
+                    // else there (Shinobi 3D's skinning: products of a quaternion) puts its
+                    // vertices in the wrong place, and the player's model was not drawn.
+                    const std::string src1_ =
+                        (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI)
+                            ? fmt::format("vec4({}.xyz, 1.0)", src1)
+                            : std::move(src1);
                     if (sanitize_mul) {
-                        const std::string src1_ =
-                            (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI)
-                                ? fmt::format("vec4({}.xyz, 1.0)", src1)
-                                : std::move(src1);
-
                         dot = fmt::format("dot(sanitize_mul({}, {}), vec4(1.0))", src1_, src2);
                     } else {
-                        dot = fmt::format("dot({}, {})", src1, src2);
+                        dot = fmt::format("dot({}, {})", src1_, src2);
                     }
                 }
 
@@ -668,6 +724,15 @@ private:
 
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
+                if (const auto jumps = ResolveBoolTest(instr, known_bools)) {
+                    if (*jumps) {
+                        AddJump(instr.flow_control.dest_offset.Value());
+                        // Nothing that follows runs, up to the next label.
+                        offset = PROGRAM_END - 1;
+                    }
+                    break;
+                }
+
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::JMPC) {
                     condition = EvaluateCondition(instr.flow_control);
@@ -678,21 +743,31 @@ private:
 
                 shader.AddLine("if ({}) {{", condition);
                 ++shader.scope;
-                shader.AddLine("{{ jmp_to = {}u; break; }}",
-                               instr.flow_control.dest_offset.Value());
+                AddJump(instr.flow_control.dest_offset.Value());
 
                 --shader.scope;
                 shader.AddLine("}}");
+                if (straight_jumps) {
+                    // What follows up to the next label runs only if the jump was not taken
+                    shader.AddLine("if (jmp_to == {}u) {{", straight_label);
+                    ++shader.scope;
+                    ++straight_guards;
+                }
                 break;
             }
 
             case OpCode::Id::CALL:
             case OpCode::Id::CALLC:
             case OpCode::Id::CALLU: {
+                const auto calls = ResolveBoolTest(instr, known_bools);
+                if (calls && !*calls) {
+                    break;
+                }
+
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::CALLC) {
                     condition = EvaluateCondition(instr.flow_control);
-                } else if (instr.opcode.Value() == OpCode::Id::CALLU) {
+                } else if (instr.opcode.Value() == OpCode::Id::CALLU && !calls) {
                     condition = GetUniformBool(instr.flow_control.bool_uniform_id);
                 }
 
@@ -708,7 +783,7 @@ private:
                                                    instr.flow_control.num_instructions);
 
                 CallSubroutine(call_sub);
-                if (instr.opcode.Value() == OpCode::Id::CALL &&
+                if ((instr.opcode.Value() == OpCode::Id::CALL || calls) &&
                     call_sub.exit_method == ExitMethod::AlwaysEnd) {
                     offset = PROGRAM_END - 1;
                 }
@@ -735,6 +810,23 @@ private:
                 const u32 else_offset = instr.flow_control.dest_offset;
                 const u32 endif_offset =
                     instr.flow_control.dest_offset + instr.flow_control.num_instructions;
+
+                if (const auto first_branch = ResolveBoolTest(instr, known_bools)) {
+                    offset = endif_offset - 1;
+                    if (*first_branch || else_offset != endif_offset) {
+                        auto& branch_sub = *first_branch ? GetSubroutine(if_offset, else_offset)
+                                                         : GetSubroutine(else_offset, endif_offset);
+                        shader.AddLine("{{");
+                        ++shader.scope;
+                        CallSubroutine(branch_sub);
+                        --shader.scope;
+                        shader.AddLine("}}");
+                        if (branch_sub.exit_method == ExitMethod::AlwaysEnd) {
+                            offset = PROGRAM_END - 1;
+                        }
+                    }
+                    break;
+                }
 
                 shader.AddLine("if ({}) {{", condition);
                 ++shader.scope;
@@ -838,7 +930,9 @@ private:
         ++shader.scope;
         shader.AddLine("int fixed_offset = offset >= -128 && offset <= 127 ? offset : 0;");
         shader.AddLine("uint index = uint((base_index + fixed_offset) & 0x7F);");
-        shader.AddLine("return index < 96u ? uniforms.f[index] : vec4(1.0);");
+        // Past the 96 uniforms the entry after them, which holds (1, 1, 1, 1): one instruction,
+        // where a comparison and a choice for each component were six
+        shader.AddLine("return uniforms.f[min(index, 96u)];");
         --shader.scope;
         shader.AddLine("}}\n");
 
@@ -876,15 +970,34 @@ private:
                 }
             } else {
                 labels.insert(subroutine.begin);
+                // A jump is written as "where to" in jmp_to. Where a jump goes back, the
+                // stretches between the labels are the cases of a switch inside a loop, and a
+                // jump goes round the loop. Where every jump goes forward, which is what
+                // programs have (their loops are LOOP instructions), the stretches follow one
+                // another, each run if jmp_to is not past its label, and what follows a jump in
+                // its stretch is run only if the jump was not taken: no loop and no switch, which
+                // the host's compiler could not take apart again (they stayed as loops in the
+                // GPU's code: a program for skinned models 10 to 30% longer for them).
+                straight_jumps = JumpsGoForward(subroutine);
                 shader.AddLine("uint jmp_to = {}u;", subroutine.begin);
-                shader.AddLine("while (true) {{");
-                ++shader.scope;
+                if (!straight_jumps) {
+                    shader.AddLine("while (true) {{");
+                    ++shader.scope;
 
-                shader.AddLine("switch (jmp_to) {{");
+                    shader.AddLine("switch (jmp_to) {{");
+                }
 
                 for (auto label : labels) {
-                    shader.AddLine("case {}u: {{", label);
-                    ++shader.scope;
+                    if (straight_jumps) {
+                        shader.AddLine("if (jmp_to <= {}u) {{", label);
+                        ++shader.scope;
+                        shader.AddLine("jmp_to = {}u;", label);
+                        straight_label = label;
+                        straight_guards = 0;
+                    } else {
+                        shader.AddLine("case {}u: {{", label);
+                        ++shader.scope;
+                    }
 
                     auto next_it = labels.lower_bound(label + 1);
                     u32 next_label = next_it == labels.end() ? subroutine.end : *next_it;
@@ -892,19 +1005,26 @@ private:
                     u32 compile_end = CompileRange(label, next_label);
                     if (compile_end > next_label && compile_end != PROGRAM_END) {
                         // This happens only when there is a label inside a IF/LOOP block
-                        shader.AddLine("{{ jmp_to = {}u; break; }}", compile_end);
+                        AddJump(compile_end);
                         labels.emplace(compile_end);
                     }
 
+                    for (; straight_guards > 0; --straight_guards) {
+                        --shader.scope;
+                        shader.AddLine("}}");
+                    }
                     --shader.scope;
                     shader.AddLine("}}");
                 }
 
-                shader.AddLine("default: return false;");
-                shader.AddLine("}}");
+                if (!straight_jumps) {
+                    shader.AddLine("default: return false;");
+                    shader.AddLine("}}");
 
-                --shader.scope;
-                shader.AddLine("}}");
+                    --shader.scope;
+                    shader.AddLine("}}");
+                }
+                straight_jumps = false;
 
                 shader.AddLine("return false;");
             }
@@ -917,6 +1037,36 @@ private:
     }
 
 private:
+    /// Whether every jump of the subroutine that can be taken goes forward (its nested blocks
+    /// included, which is more than needed). Its labels are then laid out without a loop.
+    bool JumpsGoForward(const Subroutine& subroutine) const {
+        for (u32 offset = subroutine.begin; offset < subroutine.end && offset < PROGRAM_END;
+             ++offset) {
+            const Instruction instr = {program_code[offset]};
+            const auto opcode = instr.opcode.Value();
+            if (opcode != OpCode::Id::JMPC && opcode != OpCode::Id::JMPU) {
+                continue;
+            }
+            const auto jumps = ResolveBoolTest(instr, known_bools);
+            if (jumps && !*jumps) {
+                continue;
+            }
+            if (instr.flow_control.dest_offset.Value() <= offset) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Writes a jump to a label of the subroutine being written
+    void AddJump(u32 label) {
+        if (straight_jumps) {
+            shader.AddLine("jmp_to = {}u;", label);
+        } else {
+            shader.AddLine("{{ jmp_to = {}u; break; }}", label);
+        }
+    }
+
     const std::set<Subroutine>& subroutines;
     const ProgramCode& program_code;
     const SwizzleData& swizzle_data;
@@ -924,18 +1074,28 @@ private:
     const RegGetter& inputreg_getter;
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
+    const KnownBools known_bools;
+
+    /// The subroutine being written has its labels laid out without a loop (JumpsGoForward):
+    /// the label of the stretch being written, and how many "if the jump was not taken" blocks
+    /// are open in it
+    bool straight_jumps{};
+    u32 straight_label{};
+    u32 straight_guards{};
 
     ShaderWriter shader;
 };
 
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
-                             const RegGetter& outputreg_getter, bool sanitize_mul) {
+                             const RegGetter& outputreg_getter, bool sanitize_mul,
+                             Pica::ShaderSetup::BoolSpecialization known_bools) {
 
     try {
-        auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
+        auto subroutines =
+            ControlFlowAnalyzer(program_code, main_offset, known_bools).MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
-                                inputreg_getter, outputreg_getter, sanitize_mul);
+                                inputreg_getter, outputreg_getter, sanitize_mul, known_bools);
         return generator.MoveShaderCode();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());

@@ -17,6 +17,7 @@
  *   ScheduleEvent(periodInCycles - cyclesLate, callback, "whatever")
  */
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
+#include "core/heuristics/clock_governor_policy.h"
 #include "common/logging/log.h"
 #include "common/threadsafe_queue.h"
 #include "core/global.h"
@@ -190,6 +192,11 @@ public:
 
         s64 GetMaxSliceLength() const;
 
+        /// The name of what comes next on this timer, null if nothing does (for reports)
+        const std::string* GetNextEventName() const;
+        /// When the next event on this timer is due, or -1 (profiling builds' slice tally)
+        s64 GetNextEventTime() const;
+
         void Advance();
 
         void SetNextSlice(s64 max_slice_length = MAX_SLICE_LENGTH);
@@ -201,7 +208,20 @@ public:
 
         void AddTicks(u64 ticks);
 
+        /// What AddTicks multiplies by (the emulated processor's clock against the console's)
+        double GetClockScale() const {
+            return cpu_clock_scale;
+        }
+
         s64 GetDowncount() const;
+
+        /// How many ticks of instructions, as AddTicks takes them, use up what is left of the
+        /// slice. At the console's own clock that is the downcount. At another clock a tick of
+        /// an instruction is not one of the timer's: a program given the downcount itself at
+        /// three times the clock came back with two thirds of its slice left, and went up to an
+        /// event in a row of runs, each over a third of what was left (23 of them for 10,000
+        /// ticks), with a round of all the cores for each.
+        u64 GetInstructionTicksLeft() const;
 
         void ForceExceptionCheck(s64 cycles);
 
@@ -235,6 +255,8 @@ public:
         // Stores a scaling for the internal clockspeed. Changing this number results in
         // under/overclocking the guest cpu
         double cpu_clock_scale = 1.0;
+        // Part of a tick that instructions have taken and that is not yet counted
+        double tick_remainder = 0.0;
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
@@ -252,6 +274,10 @@ public:
     explicit Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1);
 
     ~Timing() {};
+
+    /// Resets timers, event registry, and clock governor in place (for reusing Timing across
+    /// save-state loads without invalidating references held by kept-alive GPU/DSP subsystems).
+    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1);
 
     /**
      * Returns the event_type identifier. if name is not unique, it will assert.
@@ -281,6 +307,40 @@ public:
      */
     void UpdateClockSpeed(u32 cpu_clock_percentage);
 
+    /**
+     * Sets how many times the clock of the Old 3DS's processor the emulated one runs at: 3 for
+     * a title that runs at the New 3DS's 804 MHz. The system's own clock, which timers and
+     * svcGetSystemTick go by, ticks on as before: the instructions take less of it.
+     */
+    void SetProcessorClockMultiplier(u32 multiplier);
+
+    /**
+     * Fits the processor clock of a title that asked for more than the Old 3DS's to what the
+     * host can deliver. Called once per VBlank with the emulated time that passed since the
+     * call before, how long the host worked for it, and the speed the emulation is held to
+     * (1 for real time).
+     *
+     * A title gets three times the instructions per VBlank at 804 MHz. One that uses them all
+     * whatever it is given (a thread that never sleeps, as while Monster Hunter 4 Ultimate
+     * plays its opening video) costs the host three times the work too, and where the host
+     * does not have that, everything ran slow: video at half speed, sound stretched. Such a
+     * title is given what the host manages in real time instead, and all of it again as soon
+     * as there is room.
+     *
+     * Down to the Old 3DS's clock that goes by the time the host took, waits included. Below
+     * it, for every title, it goes by `host_cpu`, the time the emulation thread itself ran in
+     * `host_work`: a host that cannot run a thread of that kind in real time even at the
+     * console's own clock (one with cores of the Cortex-A73's class under Hyrule Warriors
+     * Legends, which needed twice the time) gives it as much as it manages, down to two fifths
+     * of that clock. The title then gets less done in a frame, as on a slower console, where
+     * before all of it ran slow, sound included. Waiting does not count there: giving a title
+     * less does not make the GPU faster. Without `host_cpu` (zero) nothing goes below the
+     * console's clock.
+     */
+    void GovernProcessorClock(std::chrono::microseconds emulated,
+                              std::chrono::microseconds host_work,
+                              std::chrono::microseconds host_cpu, double speed_limit);
+
     std::chrono::microseconds GetGlobalTimeUs() const;
 
     std::shared_ptr<Timer> GetTimer(std::size_t cpu_id);
@@ -300,6 +360,20 @@ private:
 
     std::vector<std::shared_ptr<Timer>> timers;
     Timer* current_timer = nullptr;
+
+    // What the scaling of the timers is made of. Neither is part of a save state: the first is
+    // a setting and the second follows from the state of the kernel.
+    u32 clock_percentage = 100;
+    u32 processor_clock_multiplier = 1;
+
+    /// What of processor_clock_multiplier the title is given at the moment, and what
+    /// GovernProcessorClock has gathered to decide on it: the VBlanks of the stretch it is
+    /// looking at, the emulated time and the host's work in them, and where the ticks and
+    /// the idle ticks of each core stood when the stretch began
+    double processor_clock_granted = 1.0;
+    double processor_clock_logged = 1.0;
+    /// Isolated processor-clock governor policy (core/heuristics/clock_governor_policy.h).
+    ClockGovernorPolicy clock_governor;
 
     // When true, the event queue can't be modified. Used while deserializing to workaround
     // destructor side effects.

@@ -1,15 +1,28 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <optional>
+#include <utility>
+#include <vector>
+#include <boost/container/small_vector.hpp>
 #include "common/common_types.h"
+#include "common/trace_markers.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "video_core/heuristics/blur_target_policy.h"
+#include "video_core/heuristics/subpixel_cull_policy.h"
+#include "video_core/pica/cover_cache.h"
 #include "video_core/pica/dirty_regs.h"
 #include "video_core/pica/geometry_pipeline.h"
+#include "video_core/pica/list_handover.h"
+#include "video_core/pica/list_repeat_policy.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica/primitive_assembly.h"
+#include "video_core/pica/program_analysis.h"
 #include "video_core/pica/regs_external.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/regs_lcd.h"
@@ -18,14 +31,19 @@
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "video_core/pica/cpu_vertex_replay.h"
 #endif
+#include "video_core/pica/wide_screen_policy.h"
 
 namespace Memory {
 class MemorySystem;
 }
 
 namespace VideoCore {
+struct DrawPixelCopy;
+struct DrawTexelBounds;
+struct DrawTextureRows;
 class RasterizerInterface;
-}
+class WorkRules;
+} // namespace VideoCore
 
 namespace Pica {
 
@@ -93,6 +111,10 @@ public:
         result += (1.f - culled_triangle_threshold) * triangle_count * nanoseconds_per_triangle;
         result += culled_triangle_threshold * triangle_count *
                   (nanoseconds_per_triangle * culled_triangle_time_cost);
+        if (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::FasterConsoleGpu)
+            [[unlikely]] {
+            result /= 4.f;
+        }
 
         triangle_count = 0;
         command_count = 0;
@@ -119,6 +141,21 @@ public:
 
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
+    /// Top-screen aspect-ratio scaling (see wide_screen_policy.h).
+    using WideScales = Pica::WideScales;
+    void SetWideFactor(f32 factor) noexcept {
+        wide_screen.SetFactor(factor);
+    }
+    [[nodiscard]] const WideScales& GetWideScales() const noexcept {
+        return wide_screen.GetScales();
+    }
+    [[nodiscard]] bool DrawsWide() const noexcept {
+        return wide_screen.DrawsWide();
+    }
+    void LoadWidePatch(u64 program_id) {
+        wide_screen.LoadPatch(program_id);
+    }
+
     void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
 
     void ProcessCmdList(PAddr list, u32 size, bool ignore_list);
@@ -133,6 +170,47 @@ public:
                                        replacement_inputs);
     }
 #endif
+    /// Command-list hand-over copies and jump scanning (see list_handover.h).
+    using CalledListCopy = ListHandover::CalledListCopy;
+    using ListScanState = ListHandover::ListScanState;
+    using CalledListFigures = ListHandover::CalledListFigures;
+    static constexpr u32 LIST_SLACK = ListHandover::LIST_SLACK;
+
+    void UseCommandListCopy(const u8* copy) noexcept {
+        list_handover.UseCommandListCopy(copy);
+    }
+    [[nodiscard]] ListScanState ListScanStateNow() const {
+        return ListHandover::ScanStateFrom(regs.internal);
+    }
+    static bool TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u32 size,
+                                u32 readable, ListScanState& state, bool follow_draws,
+                                std::vector<CalledListCopy>& lists, std::vector<u8>& taken,
+                                std::vector<std::pair<PAddr, u32>>* targets = nullptr) {
+        return ListHandover::TakeCalledLists(memory, bytes, size, readable, state, follow_draws,
+                                             lists, taken, targets);
+    }
+    void UseCalledLists(const std::vector<CalledListCopy>* lists, const u8* bytes) noexcept {
+        list_handover.UseCalledLists(lists, bytes);
+    }
+    CalledListFigures TakeCalledListFigures() noexcept {
+        return list_handover.TakeFigures();
+    }
+
+    [[nodiscard]] u64 CommandSite() const {
+        return (static_cast<u64>(cmd_list.addr) << 32) | cmd_list.current_index;
+    }
+
+    /// The share of the viewport that the box around the vertices of the draw about to be
+    /// carried out takes up, for a draw of two triangles at the most, whose vertices are
+    /// shaded here to find out. One, all of it, where that cannot be told.
+    float SmallDrawViewportShare(bool is_indexed);
+
+    using DrawBox = Pica::DrawBox;
+
+    /// The box around the vertices of the draw about to be carried out, for a draw of two
+    /// triangles at the most, whose vertices are shaded here to find out. False where that
+    /// cannot be told; a box without area for a draw that is outside of the viewport.
+    bool SmallDrawBox(bool is_indexed, DrawBox& box, bool apply_wide = true);
 
 private:
     void InitializeRegs();
@@ -155,7 +233,82 @@ private:
 
     void DrawArrays(bool is_indexed);
 
+    /// Draws shaded on the CPU that follow each other (sprites, a quad each) are drawn by the
+    /// host together: their triangles stay with the rasterizer until something the drawing
+    /// itself goes by is about to change. That is any register below the vertex pipeline's
+    /// (targets, textures, blending, lighting; the pipeline's, the vertex shader's and the
+    /// geometry shader's only decide what the triangles are), a draw that is not added to
+    /// them, or the end of the list.
+    void FlushSoftwareBatch();
+
+    /// The scales for the draw about to be carried out (delegates to wide_screen).
+    WideScales DecideWideScales(bool is_indexed);
+    WideScreenPolicy wide_screen;
+
+    static constexpr u32 FIRST_VERTEX_REG = 0x200;
+    static constexpr u32 MAX_BATCHED_DRAWS = 128;
+    bool sw_batch_open{};
+    u32 sw_batch_draws{};
+
+    /// What rules that leave work out want to know of the draw about to be made, see
+    /// VideoCore::DrawFacts
+    class Facts;
+    friend class Facts;
+
+    /// Command lists sent again unchanged (pica_core_internal.h, list_repeat.cpp).
+    struct ListRepeat;
+    std::unique_ptr<ListRepeat> list_repeat;
+    void RunCommands();
+    bool RunListChecking(const u8* head, u32 size);
+    bool RepeatOnDraw(bool is_indexed, Facts& facts);
+    std::optional<u64> PriorContentKey(Facts& facts, const Common::Rectangle<s32>& area,
+                                       bool& with_depth);
+    struct PriorRules;
+    Common::Rectangle<s32> RepeatDrawArea() const;
+    void NoteListResult(u32 slot);
+    u32 KeepRunImage(u32 slot, u32 draws);
+    std::optional<u64> ListRole(const u8* head, u32 size) const;
+    void VerifyKeptImage(PAddr list, u32 slot);
+    bool RepeatDrawKey(bool is_indexed, u64& key);
+    std::optional<u64> SmallDrawOutputs(bool is_indexed);
+    bool SmallDrawTextureSpan(bool is_indexed, u32 which, Common::Vec2<f32>& low,
+                              Common::Vec2<f32>& high);
+    u32 lighting_lut_writes{};
+    void TellRulesOfImmediateDraw();
+
+    /// Draw-state hash & shader program analysis (see program_analysis.h).
+    u64 TwinState(bool clears, bool light_vectors = true);
+    template <typename Func>
+    void ForTwinRegisters(bool clears, Func&& func, bool light_vectors = true) const;
+    ProgramAnalysis program_analysis;
+
     void LoadVertices(bool is_indexed);
+    ShaderEngine& EngineForFewVertices();
+
+    /// Geometry cover & texture/colour/depth probes (draw_facts.cpp).
+    bool CoversViewport(bool is_indexed, bool* exactly = nullptr);
+    bool MeshCoversViewport(bool is_indexed, bool* exactly);
+    bool LargeMeshCoversPixels(bool is_indexed, u64 state);
+    template <typename Sink>
+    bool ForDrawnTriangles(bool is_indexed, u32 most_vertices, f32& width, f32& height,
+                           Sink&& sink);
+    CoverCache cover_cache;
+
+    bool TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows);
+    bool PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy);
+    std::optional<std::array<u8, 4>> VertexColourOfDraw(bool is_indexed);
+    std::optional<float> VertexDepthOfDraw(bool is_indexed);
+    u32 TexelStepUnitsOfDraw(bool is_indexed);
+    u32 MultiDrawTexelStepUnits(bool is_indexed);
+    VideoCore::SubpixelCullPolicy::Decision SubpixelCullFlatDraw(bool is_indexed);
+    u32 OwnPixelUnitsOfDraw(bool is_indexed);
+    VideoCore::BlurTapDetector blur_tap_detector;
+    bool TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds);
+    bool SmallDrawOutputHash(bool is_indexed, u64& hash);
+
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    void LogLeftOutDraw(bool is_indexed);
+#endif
 
 #ifdef ENABLE_MM3D_PRESENTATION
     CpuVertexReplay cpu_vertex_replay;
@@ -163,6 +316,12 @@ private:
 #endif
 
 public:
+    /// The most vertices of a draw that is looked at for whether it covers its viewport
+    static constexpr u32 MAX_COVER_VERTICES = 36;
+    /// The same for a mesh that would reset the depth buffer, which is looked at pixel by
+    /// pixel
+    static constexpr u32 MAX_COVER_VERTICES_LARGE = 1024;
+
     union Regs {
         static constexpr std::size_t NUM_REGS = 0x732;
 
@@ -285,8 +444,8 @@ public:
             BitField<0, 1, u8> noise_lut_dirty;
             BitField<2, 1, u8> color_map_dirty;
             BitField<3, 1, u8> alpha_map_dirty;
-            BitField<4, 1, u8> lut_dirty;
-            BitField<5, 1, u8> diff_lut_dirty;
+            BitField<4, 1, u8> color_lut_dirty;
+            BitField<5, 1, u8> color_diff_lut_dirty;
         };
 
     private:
@@ -417,9 +576,36 @@ public:
         PAddr paddr;
         bool vp_heigh_found = false;
         bool paddr_found = false;
+        // Whether the scanned list issues any geometry.
+        bool has_draw = false;
     };
 
     RenderPropertiesGuess GuessCmdRenderProperties(PAddr list, u32 size);
+
+    /// Sets who is asked about each draw before it is carried out: the rules that find work
+    /// that need not be done, see VideoCore::WorkRules
+    void SetWorkRules(VideoCore::WorkRules* rules) {
+        work_rules = rules;
+    }
+
+    /// Command lists sent again unchanged (see list_repeat_policy.h).
+    using ListRepeatEnd = Pica::ListRepeatEnd;
+    using enum Pica::ListRepeatEnd;
+    using PriorRule = Pica::PriorRule;
+    using enum Pica::PriorRule;
+    using ListRepeatFigures = Pica::ListRepeatFigures;
+    ListRepeatFigures TakeListRepeatFigures();
+    void ForgetListRepeats();
+    void ResetHeuristics(bool reset_wide = false) {
+        ForgetListRepeats();
+        program_analysis.Reset();
+        blur_tap_detector.Reset();
+        if (reset_wide) {
+            wide_screen.Reset();
+        }
+    }
+    void NoteMemoryFill(PAddr start, PAddr end, u32 value, u32 mode);
+    void NoteTransfer();
 
 private:
     Memory::MemorySystem& memory;
@@ -434,7 +620,11 @@ private:
     PAddr camera_upload_list_address{};
     bool camera_upload_source_valid{};
 #endif
+    ListHandover list_handover;
+    VideoCore::WorkRules* work_rules{};
     std::unique_ptr<ShaderEngine> shader_engine;
+    /// Shades a few vertices while `shader_engine` does not have their shader ready
+    std::unique_ptr<ShaderEngine> few_vertices_engine;
 };
 
 #define GPU_REG_INDEX(field_name) (offsetof(Pica::PicaCore::Regs, field_name) / sizeof(u32))

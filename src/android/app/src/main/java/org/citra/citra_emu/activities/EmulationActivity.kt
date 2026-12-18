@@ -132,7 +132,17 @@ class EmulationActivity : AppCompatActivity() {
         reattachExistingSession = NativeLibrary.isRunning()
         requestWindowFeature(Window.FEATURE_NO_TITLE)
 
-        RefreshRateUtil.enforceRefreshRate(this, sixtyHz = true)
+        val highRefresh = org.citra.citra_emu.BuildConfig.DEKUI_PRESENTATION && runCatching {
+            org.citra.citra_emu.utils.DekuiPresentationStore(this).read()
+                .optBoolean(org.citra.citra_emu.utils.ReMaskedHighRefresh.setting)
+        }.getOrDefault(false)
+        val mode = if (highRefresh) org.citra.citra_emu.utils.ReMaskedHighRefresh.displayMode(this) else null
+        NativeLibrary.requestHighRefresh(mode != null)
+        if (mode != null) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = mode.modeId }
+        } else {
+            RefreshRateUtil.enforceRefreshRate(this, sixtyHz = true)
+        }
 
         ThemeUtil.setTheme(this)
 

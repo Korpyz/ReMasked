@@ -1,10 +1,12 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
 #include <array>
+#include <utility>
+#include <vector>
 #include <sirit/sirit.h>
 
 #include "video_core/pica/regs_framebuffer.h"
@@ -36,7 +38,8 @@ class FragmentModule : public Sirit::Module {
     static constexpr u32 NUM_NON_PROC_TEX_UNITS = 3;
 
 public:
-    explicit FragmentModule(const FSConfig& config, const Profile& profile);
+    explicit FragmentModule(const FSConfig& config, const Profile& profile, bool half_combiners,
+                            bool light_blocks = true);
     ~FragmentModule();
 
     /// Emits SPIR-V bytecode corresponding to the provided pica fragment configuration
@@ -81,8 +84,113 @@ private:
     [[nodiscard]] Id AppendProcTexCombineAndMap(Pica::TexturingRegs::ProcTexCombiner combiner, Id u,
                                                 Id v, Id offset);
 
-    /// Rounds the provided variable to the nearest 1/255th
+    // While `relaxed` is on, what the instructions that follow work out is marked as needing no
+    // more than half precision, where it is a float. The combiners work with bytes, which half
+    // holds exactly: what comes out of one after the rounding is the same byte or, for a product
+    // in 2 to 5 out of a hundred pairs of bytes, the one next to it.
+    [[nodiscard]] bool IsFloat(Id type) const {
+        return type.value == f32_id.value || type.value == vec_ids.ids[0].value ||
+               type.value == vec_ids.ids[1].value || type.value == vec_ids.ids[2].value;
+    }
+    Id Marked(Id type, Id result) {
+        if (relaxed && IsFloat(type)) {
+            Decorate(result, spv::Decoration::RelaxedPrecision);
+        }
+        return result;
+    }
+    template <typename... Args>
+    Id OpLoad(Id type, Args... args) {
+        return Marked(type, Module::OpLoad(type, args...));
+    }
+    template <typename... Args>
+    Id OpFunctionCall(Id type, Args... args) {
+        return Marked(type, Module::OpFunctionCall(type, args...));
+    }
+    template <typename... Args>
+    Id OpVectorShuffle(Id type, Id vector_1, Id vector_2, Args... args) {
+        return Marked(type, Module::OpVectorShuffle(type, vector_1, vector_2, args...));
+    }
+    template <typename... Args>
+    Id OpCompositeExtract(Id type, Id composite, Args... args) {
+        return Marked(type, Module::OpCompositeExtract(type, composite, args...));
+    }
+    template <typename... Args>
+    Id OpCompositeConstruct(Id type, Args... args) {
+        return Marked(type, Module::OpCompositeConstruct(type, args...));
+    }
+    template <typename... Args>
+    Id OpImageSampleImplicitLod(Id type, Args... args) {
+        return Marked(type, Module::OpImageSampleImplicitLod(type, args...));
+    }
+    template <typename... Args>
+    Id OpImageSampleExplicitLod(Id type, Args... args) {
+        return Marked(type, Module::OpImageSampleExplicitLod(type, args...));
+    }
+    template <typename... Args>
+    Id OpImageSampleProjImplicitLod(Id type, Args... args) {
+        return Marked(type, Module::OpImageSampleProjImplicitLod(type, args...));
+    }
+    Id OpVectorTimesScalar(Id type, Id a, Id b) {
+        return Marked(type, Module::OpVectorTimesScalar(type, a, b));
+    }
+    Id OpFAdd(Id type, Id a, Id b) {
+        return Marked(type, Module::OpFAdd(type, a, b));
+    }
+    Id OpFSub(Id type, Id a, Id b) {
+        return Marked(type, Module::OpFSub(type, a, b));
+    }
+    Id OpFMul(Id type, Id a, Id b) {
+        return Marked(type, Module::OpFMul(type, a, b));
+    }
+    Id OpDot(Id type, Id a, Id b) {
+        return Marked(type, Module::OpDot(type, a, b));
+    }
+    Id OpFMin(Id type, Id a, Id b) {
+        return Marked(type, Module::OpFMin(type, a, b));
+    }
+    Id OpFClamp(Id type, Id value, Id low, Id high) {
+        return Marked(type, Module::OpFClamp(type, value, low, high));
+    }
+    Id OpFma(Id type, Id a, Id b, Id c) {
+        return Marked(type, Module::OpFma(type, a, b, c));
+    }
+    Id OpFMix(Id type, Id x, Id y, Id a) {
+        return Marked(type, Module::OpFMix(type, x, y, a));
+    }
+    Id OpRound(Id type, Id value) {
+        return Marked(type, Module::OpRound(type, value));
+    }
+
+    /// The sum of two values less a half. Of two bytes that is always halfway between two bytes:
+    /// where only half precision is kept, it is worked out in whole numbers, which are exact.
+    [[nodiscard]] Id AddSigned(Id type, Id first, Id second);
+
+    /// Rounds the provided variable to the nearest 1/255th, unless it is known to hold
+    /// nothing else already
     [[nodiscard]] Id Byteround(Id variable_id, u32 size = 1);
+
+    /// What can be known of a value while the shader is made
+    enum Known : u8 {
+        /// Every component is what rounding to 1/255 gives. That is so for the result of
+        /// the rounding and for what is made of it without arithmetic that could leave
+        /// another value: picking components, clamping to 0..1 and multiplying by a power
+        /// of two. Rounding such a value again gives the same bits, at three instructions
+        /// a component that no driver can take out.
+        KnownRounded = 1,
+        /// Every component is zero, or every component is one (and so rounded as well)
+        KnownZero = 2,
+        KnownOne = 4,
+    };
+
+    /// Notes what is known of a value, and returns the value
+    Id Note(Id id, u8 known);
+    [[nodiscard]] u8 KnownOf(Id id) const;
+    Id Snapped(Id id) {
+        return Note(id, KnownRounded);
+    }
+    [[nodiscard]] bool IsSnapped(Id id) const {
+        return (KnownOf(id) & KnownRounded) != 0;
+    }
 
     /// LUT sampling uitlity
     /// For NoiseLUT/ColorMap/AlphaMap, coord=0.0 is lut[0], coord=127.0/128.0 is lut[127] and
@@ -224,6 +332,11 @@ private:
     const Profile& profile;
 
     bool use_fragment_shader_barycentric{};
+    /// Whether the combiners work in half precision, and whether that is what is being written
+    bool half_combiners{};
+    bool relaxed{};
+    /// Whether a light that adds nothing at a pixel is skipped there (see WriteLighting)
+    bool light_blocks{true};
 
     Id void_id{};
     Id bool_id{};
@@ -239,7 +352,7 @@ private:
     Id image2d_id{};
     Id image_cube_id{};
     Id image_buffer_id{};
-    Id image_r32_id{};
+    Id image2d_u32_id{};
     Id sampler_id{};
     Id shader_data_id{};
 
@@ -252,22 +365,32 @@ private:
 
     Id gl_frag_coord_id{};
     Id gl_frag_depth_id{};
+    /// The depth of a draw with W-buffering as the vertex stage gives it (ATTRIBUTE_W_DEPTH)
+    Id w_depth_id{};
     Id gl_bary_coord_id{};
     Id depth{};
 
     Id tex0_id{};
     Id tex1_id{};
     Id tex2_id{};
+    /// The colour attachment as an input of the subpass, and its type, where a unit reads the
+    /// fragment's own pixel (TextureConfig::own_pixel)
+    Id own_color_id{};
+    Id own_color_type_id{};
     Id texture_buffer_lut_lf_id{};
     Id texture_buffer_lut_rg_id{};
     Id texture_buffer_lut_rgba_id{};
-    Id shadow_texture_px_id{};
 
     Id texture_buffer_lut_lf{};
     Id texture_buffer_lut_rg{};
     Id texture_buffer_lut_rgba{};
 
     Id rounded_primary_color{};
+    /// The values something is known of, with what that is
+    std::vector<std::pair<u32, u8>> known_values;
+    /// Whether values that are rounded already are rounded again all the same, as they
+    /// used to be
+    bool legacy_rounding{};
     Id primary_fragment_color{};
     Id secondary_fragment_color{};
     Id combiner_buffer{};
@@ -291,9 +414,11 @@ private:
  * Generates the SPIR-V fragment shader program source code for the current Pica state
  * @param config ShaderCacheKey object generated for the current Pica state, used for the shader
  *               configuration (NOTE: Use state in this struct only, not the Pica registers!)
- * @param separable_shader generates shader that can be used for separate shader object
- * @returns String of the shader source code
+ * @param half_combiners whether the combiners are marked as needing no more than half precision
+ * @param light_blocks whether a light that adds nothing at a pixel is skipped there
+ * @returns The words of the SPIR-V module
  */
-std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile);
+std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile,
+                                        bool half_combiners, bool light_blocks = true);
 
 } // namespace Pica::Shader::Generator::SPIRV

@@ -1,8 +1,10 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
+#include "common/trace_markers.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/shader_gen.h"
 
 namespace Pica::Shader::Generator::GLSL {
 
@@ -63,6 +65,7 @@ struct LightSrc {
     vec3 diffuse;
     vec3 ambient;
     vec3 position;
+    float position_length;
     vec3 spot_direction;
     float dist_atten_bias;
     float dist_atten_scale;
@@ -144,6 +147,15 @@ vec4 secondary_fragment_color = vec4(0.0);
     WriteScissor();
     WriteDepth();
 
+    if (config.framebuffer.color_unused) {
+        // Nobody reads the colour: where the fragment is and how deep is all that is left
+        if (!config.framebuffer.depth_from_viewport) {
+            out += "gl_FragDepth = depth;\n";
+        }
+        out += '}';
+        return out;
+    }
+
     // Write shader source to emulate all enabled PICA lights
     WriteLighting();
 
@@ -183,7 +195,9 @@ vec4 secondary_fragment_color = vec4(0.0);
     if (config.framebuffer.shadow_rendering) {
         WriteShadow();
     } else {
-        out += "gl_FragDepth = depth;\n";
+        if (!config.framebuffer.depth_from_viewport) {
+            out += "gl_FragDepth = depth;\n";
+        }
         // Round the final fragment color to maintain the PICA's 8 bits of precision
         out += "combiner_output = byteround(combiner_output);\n";
         WriteBlending();
@@ -204,6 +218,19 @@ void FragmentModule::WriteDepth() {
     // original range of [-1, 0]. If the depth range is [0, 1], so all we need to do is
     // un-negate the value to range [-1, 0]. Once we have z_over_w, we can do our own transformation
     // according to PICA specification.
+    if (config.framebuffer.depth_from_viewport) {
+        // The viewport depth range already applied the PICA depth mapping.
+        out += "float depth = gl_FragCoord.z;\n";
+        return;
+    }
+    if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+        // With W-buffering the depth is (z / w * scale + offset) * w = z * scale + offset * w,
+        // linear in the clip coordinates: the vertex stage works it out at the vertices and it
+        // comes here interpolated with perspective, which is the same number without a
+        // division for every fragment.
+        out += "float depth = w_depth;\n";
+        return;
+    }
     if (profile.has_minus_one_to_one_range) {
         out += "float z_over_w = -2.0 * gl_FragCoord.z + 1.0;\n";
     } else {
@@ -631,6 +658,20 @@ void FragmentModule::WriteLighting() {
         }
     };
 
+    // A shared table's value times its scale; a table that holds 0 or 1 everywhere is that
+    // value, with no lookup (LightConfig::FoldFlatTables)
+    const auto scaled_lut_value = [&](const LutConfig& lut, LightingRegs::LightingSampler sampler,
+                                      u32 light_num) -> std::string {
+        if (lut.flat == LutConfig::FlatZero) {
+            return "0.0";
+        }
+        if (lut.flat == LutConfig::FlatOne) {
+            return fmt::format("{:#}", lut.GetScale());
+        }
+        return fmt::format("({:#} * {})", lut.GetScale(),
+                           get_lut_value(sampler, light_num, lut.type, lut.abs_input));
+    };
+
     // Write the code to emulate each enabled light
     for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
         const auto& light_config = lighting.lights[light_index];
@@ -638,12 +679,19 @@ void FragmentModule::WriteLighting() {
 
         // Compute light vector (directional or positional)
         if (light_config.directional) {
+            // The direction to a directional light and its distance are the same for every
+            // fragment, and come worked out
             out += fmt::format("light_vector = {}.position;\n", light_src);
+            out += fmt::format("light_distance = {}.position_length;\n", light_src);
         } else {
-            out += fmt::format("light_vector = {}.position + view;\n", light_src);
+            if (light_config.directional) {
+                out += fmt::format("light_vector = {}.position;\n", light_src);
+            } else {
+                out += fmt::format("light_vector = {}.position + view;\n", light_src);
+            }
+            out += "light_distance = length(light_vector);\n";
+            out += "light_vector = normalize(light_vector);\n";
         }
-        out += fmt::format("light_distance = length(light_vector);\n", light_src);
-        out += fmt::format("light_vector = normalize(light_vector);\n", light_src);
 
         out += fmt::format("spot_dir = {}.spot_direction;\n", light_src);
         out += "half_vector = normalize(view) + light_vector;\n";
@@ -659,20 +707,33 @@ void FragmentModule::WriteLighting() {
             out += "clamp_highlights = sign(dot_product);\n";
         }
 
+        // A term whose colour is black adds nothing: it is left out, with what only feeds it
+        const bool spec0_used = !light_config.specular_0_zero;
+        const bool spec1_used = !light_config.specular_1_zero;
+        const bool diffuse_used = !light_config.diffuse_zero;
+        const bool ambient_used = !light_config.ambient_zero;
+        const bool primary_used = diffuse_used || ambient_used;
+        const bool secondary_used = spec0_used || spec1_used;
+        const bool light_used = primary_used || secondary_used;
+
         // If enabled, compute spot light attenuation value
         std::string spot_atten = "1.0";
-        if (light_config.spot_atten_enable &&
+        if (light_used && light_config.spot_atten_enable &&
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
-            const std::string value =
-                get_lut_value(LightingRegs::SpotlightAttenuationSampler(light_config.num),
-                              light_config.num, lighting.lut_sp.type, lighting.lut_sp.abs_input);
-            spot_atten = fmt::format("({:#} * {})", lighting.lut_sp.GetScale(), value);
+            if (light_config.spot_one) {
+                spot_atten = fmt::format("{:#}", lighting.lut_sp.GetScale());
+            } else {
+                const std::string value = get_lut_value(
+                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
+                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
+                spot_atten = fmt::format("({:#} * {})", lighting.lut_sp.GetScale(), value);
+            }
         }
 
         // If enabled, compute distance attenuation value
         std::string dist_atten = "1.0";
-        if (light_config.dist_atten_enable) {
+        if (light_used && light_config.dist_atten_enable) {
             const std::string index = fmt::format("clamp({}.dist_atten_scale * light_distance "
                                                   "+ {}.dist_atten_bias, 0.0, 1.0)",
                                                   light_src, light_src, light_src);
@@ -680,7 +741,8 @@ void FragmentModule::WriteLighting() {
             dist_atten = fmt::format("LookupLightingLUTUnsigned({}, {})", sampler, index);
         }
 
-        if (light_config.geometric_factor_0 || light_config.geometric_factor_1) {
+        if ((light_config.geometric_factor_0 && spec0_used) ||
+            (light_config.geometric_factor_1 && spec1_used)) {
             out += "geo_factor = dot(half_vector, half_vector);\n"
                    "geo_factor = geo_factor == 0.0 ? 0.0 : min("
                    "dot_product / geo_factor, 1.0);\n";
@@ -688,14 +750,12 @@ void FragmentModule::WriteLighting() {
 
         // Specular 0 component
         std::string d0_lut_value = "1.0";
-        if (lighting.lut_d0.enable &&
+        if (spec0_used && lighting.lut_d0.enable &&
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::Distribution0)) {
             // Lookup specular "distribution 0" LUT value
-            const std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Distribution0, light_config.num,
-                              lighting.lut_d0.type, lighting.lut_d0.abs_input);
-            d0_lut_value = fmt::format("({:#} * {})", lighting.lut_d0.GetScale(), value);
+            d0_lut_value = scaled_lut_value(
+                lighting.lut_d0, LightingRegs::LightingSampler::Distribution0, light_config.num);
         }
         std::string specular_0 = fmt::format("({} * {}.specular_0)", d0_lut_value, light_src);
         if (light_config.geometric_factor_0) {
@@ -703,54 +763,49 @@ void FragmentModule::WriteLighting() {
         }
 
         // If enabled, lookup ReflectRed value, otherwise, 1.0 is used
-        if (lighting.lut_rr.enable &&
+        if (spec1_used && lighting.lut_rr.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectRed)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectRed, light_config.num,
-                              lighting.lut_rr.type, lighting.lut_rr.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rr.GetScale(), value);
-            out += fmt::format("refl_value.r = {};\n", value);
+            out += fmt::format(
+                "refl_value.r = {};\n",
+                scaled_lut_value(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed,
+                                 light_config.num));
         } else {
             out += "refl_value.r = 1.0;\n";
         }
 
         // If enabled, lookup ReflectGreen value, otherwise, ReflectRed value is used
-        if (lighting.lut_rg.enable &&
+        if (spec1_used && lighting.lut_rg.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectGreen)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectGreen, light_config.num,
-                              lighting.lut_rg.type, lighting.lut_rg.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rg.GetScale(), value);
-            out += fmt::format("refl_value.g = {};\n", value);
+            out += fmt::format(
+                "refl_value.g = {};\n",
+                scaled_lut_value(lighting.lut_rg, LightingRegs::LightingSampler::ReflectGreen,
+                                 light_config.num));
         } else {
             out += "refl_value.g = refl_value.r;\n";
         }
 
         // If enabled, lookup ReflectBlue value, otherwise, ReflectRed value is used
-        if (lighting.lut_rb.enable &&
+        if (spec1_used && lighting.lut_rb.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectBlue)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectBlue, light_config.num,
-                              lighting.lut_rb.type, lighting.lut_rb.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rb.GetScale(), value);
-            out += fmt::format("refl_value.b = {};\n", value);
+            out += fmt::format(
+                "refl_value.b = {};\n",
+                scaled_lut_value(lighting.lut_rb, LightingRegs::LightingSampler::ReflectBlue,
+                                 light_config.num));
         } else {
             out += "refl_value.b = refl_value.r;\n";
         }
 
         // Specular 1 component
         std::string d1_lut_value = "1.0";
-        if (lighting.lut_d1.enable &&
+        if (spec1_used && lighting.lut_d1.enable &&
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::Distribution1)) {
             // Lookup specular "distribution 1" LUT value
-            const std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Distribution1, light_config.num,
-                              lighting.lut_d1.type, lighting.lut_d1.abs_input);
-            d1_lut_value = fmt::format("({:#} * {})", lighting.lut_d1.GetScale(), value);
+            d1_lut_value = scaled_lut_value(
+                lighting.lut_d1, LightingRegs::LightingSampler::Distribution1, light_config.num);
         }
         std::string specular_1 =
             fmt::format("({} * refl_value * {}.specular_1)", d1_lut_value, light_src);
@@ -764,10 +819,8 @@ void FragmentModule::WriteLighting() {
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::Fresnel)) {
             // Lookup fresnel LUT value
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
-                              lighting.lut_fr.type, lighting.lut_fr.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_fr.GetScale(), value);
+            const std::string value = scaled_lut_value(
+                lighting.lut_fr, LightingRegs::LightingSampler::Fresnel, light_config.num);
 
             // Enabled for diffuse lighting alpha component
             if (lighting.enable_primary_alpha) {
@@ -787,13 +840,29 @@ void FragmentModule::WriteLighting() {
         const auto shadow_secondary = shadow_secondary_enable ? " * shadow.rgb" : "";
 
         // Compute primary fragment color (diffuse lighting) function
-        out += fmt::format(
-            "diffuse_sum.rgb += (({}.diffuse * dot_product{}) + {}.ambient) * {} * {};\n",
-            light_src, shadow_primary, light_src, dist_atten, spot_atten);
+        if (primary_used) {
+            std::string term;
+            if (diffuse_used) {
+                term = fmt::format("({}.diffuse * dot_product{})", light_src, shadow_primary);
+            }
+            if (ambient_used) {
+                term = diffuse_used ? fmt::format("({} + {}.ambient)", term, light_src)
+                                    : fmt::format("{}.ambient", light_src);
+            }
+            // The attenuations are scalars: multiplied with each other first, they scale the
+            // colour once
+            out +=
+                fmt::format("diffuse_sum.rgb += {} * ({} * {});\n", term, dist_atten, spot_atten);
+        }
 
         // Compute secondary fragment color (specular lighting) function
-        out += fmt::format("specular_sum.rgb += ({} + {}) * clamp_highlights * {} * {}{};\n",
-                           specular_0, specular_1, dist_atten, spot_atten, shadow_secondary);
+        if (secondary_used) {
+            const std::string term = spec0_used && spec1_used
+                                         ? fmt::format("({} + {})", specular_0, specular_1)
+                                         : (spec0_used ? specular_0 : specular_1);
+            out += fmt::format("specular_sum.rgb += {} * (clamp_highlights * {} * {}){};\n", term,
+                               dist_atten, spot_atten, shadow_secondary);
+        }
     }
 
     // Apply shadow attenuation to alpha components if enabled
@@ -1284,6 +1353,14 @@ void FragmentModule::DefineInterface() {
         define_input("vec4 normquat", Semantic::Normquat);
     }
     define_input("vec3 view", Semantic::View);
+    if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering &&
+        !config.framebuffer.depth_from_viewport) {
+        // (ATTRIBUTE_W_DEPTH, see WriteDepth)
+        if (profile.has_separable_shaders) {
+            out += fmt::format("layout (location = {}) ", static_cast<u32>(ATTRIBUTE_W_DEPTH));
+        }
+        out += "in float w_depth;\n";
+    }
 
     // Output attributes
     out += "layout (location = 0) out vec4 color;\n\n";
@@ -1316,12 +1393,21 @@ void FragmentModule::DefineBindingsVK() {
                            num_descriptors);
     }
 
+    if (use_blend_fallback) {
+        out += "layout(set = 1, binding = 3) uniform sampler2D tex_color;\n";
+    }
+
     // Utility textures
     if (config.framebuffer.shadow_rendering) {
         out += "layout(set = 2, binding = 0, r32ui) uniform uimage2D shadow_buffer;\n\n";
     }
     if (user.use_custom_normal) {
         out += "layout(set = 2, binding = 1) uniform sampler2D tex_normal;\n";
+    }
+    if (config.texture.own_pixel != 0) {
+        // The colour attachment of the pass, read where the fragment is (TextureConfig::own_pixel)
+        out += "layout(input_attachment_index = 0, set = 2, binding = 2) uniform subpassInput "
+               "own_color;\n";
     }
 }
 
@@ -1684,6 +1770,12 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         return;
     }
 
+    if (texture_unit < 3 && ((config.texture.own_pixel >> texture_unit) & 1) != 0) {
+        // The texture is the colour buffer the draw goes into, taken at the fragment's own pixel
+        out += "return subpassLoad(own_color);\n}";
+        return;
+    }
+
     if (texture_unit < 3) {
         const u32 texcoord_num =
             texture_unit == 2 && config.texture.texture2_use_coord1 ? 1 : texture_unit;
@@ -1705,16 +1797,41 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         }
     }
 
+    // A 2D texture whose rows go from the top (an ETC1 texture kept in its blocks) has t turned
+    // over, for the units the configuration names (rows_from_top); the others are sampled as
+    // they were without such textures
+    const auto coord_of = [&](std::string_view coord) -> std::string {
+        if (((config.texture.rows_from_top >> texture_unit) & 1) == 0) {
+            return std::string{coord};
+        }
+        out += fmt::format("vec2 tc = vec2({0}.x, 1.0 - {0}.y);\n", coord);
+        return "tc";
+    };
+
     switch (texture_unit) {
     case 0:
         switch (config.texture.texture0_type) {
-        case TexturingRegs::TextureConfig::Texture2D:
-            out += "return textureLod(tex0, texcoord0, getLod(texcoord0 * "
-                   "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);";
+        case TexturingRegs::TextureConfig::Texture2D: {
+            const std::string tc = coord_of("texcoord0");
+            if (config.texture.single_level & 1u) {
+                out += fmt::format("return textureLod(tex0, {}, 0.0);", tc);
+            } else if (config.texture.hardware_lod) {
+                out += fmt::format("return texture(tex0, {}, tex_lod_bias[0]);", tc);
+            } else {
+                out += fmt::format("return textureLod(tex0, {0}, getLod({0} * "
+                                   "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);",
+                                   tc);
+            }
             break;
+        }
         case TexturingRegs::TextureConfig::Projection2D:
             // TODO (wwylele): find the exact LOD formula for projection texture
-            out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
+            if ((config.texture.rows_from_top & 1u) != 0) {
+                out += "return textureProj(tex0, vec3(texcoord0.x, texcoord0_w - texcoord0.y, "
+                       "texcoord0_w));";
+            } else {
+                out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
+            }
             break;
         case TexturingRegs::TextureConfig::TextureCube:
             out += "return texture(tex0, vec3(texcoord0, texcoord0_w));";
@@ -1733,19 +1850,33 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
             break;
         }
         break;
-    case 1:
-        out += "return textureLod(tex1, texcoord1, getLod(texcoord1 * vec2(textureSize(tex1, "
-               "0))) + tex_lod_bias[1]);";
-        break;
-    case 2:
-        if (config.texture.texture2_use_coord1) {
-            out += "return textureLod(tex2, texcoord1, getLod(texcoord1 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+    case 1: {
+        const std::string tc = coord_of("texcoord1");
+        if (config.texture.single_level & 2u) {
+            out += fmt::format("return textureLod(tex1, {}, 0.0);", tc);
+        } else if (config.texture.hardware_lod) {
+            out += fmt::format("return texture(tex1, {}, tex_lod_bias[1]);", tc);
         } else {
-            out += "return textureLod(tex2, texcoord2, getLod(texcoord2 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+            out += fmt::format("return textureLod(tex1, {0}, getLod({0} * vec2(textureSize(tex1, "
+                               "0))) + tex_lod_bias[1]);",
+                               tc);
         }
         break;
+    }
+    case 2: {
+        const std::string tc =
+            coord_of(config.texture.texture2_use_coord1 ? "texcoord1" : "texcoord2");
+        if (config.texture.single_level & 4u) {
+            out += fmt::format("return textureLod(tex2, {}, 0.0);", tc);
+        } else if (config.texture.hardware_lod) {
+            out += fmt::format("return texture(tex2, {}, tex_lod_bias[2]);", tc);
+        } else {
+            out += fmt::format("return textureLod(tex2, {0}, getLod({0} * "
+                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);",
+                               tc);
+        }
+        break;
+    }
     case 3:
         if (config.proctex.enable) {
             out += "return ProcTex();";

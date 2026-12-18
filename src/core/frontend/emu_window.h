@@ -1,9 +1,10 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -260,6 +261,19 @@ public:
     }
 
     /**
+     * Whether what is presented to this window can be seen. A frontend may keep a window around
+     * that is currently shown nowhere (Android does for its secondary display); renderers do not
+     * draw to such a window.
+     */
+    bool IsVisible() const {
+        return is_visible.load(std::memory_order_relaxed);
+    }
+
+    void SetVisible(bool visible) {
+        is_visible.store(visible, std::memory_order_relaxed);
+    }
+
+    /**
      * Requests for a frontend to setup a framebuffer.
      */
     virtual void SetupFramebuffer() {}
@@ -335,17 +349,6 @@ private:
 
     void CreateTouchState();
 
-    /**
-     * Check if the given x/y coordinates are within the touchpad specified by the framebuffer
-     * layout
-     * @param layout FramebufferLayout object describing the framebuffer size and screen positions
-     * @param framebuffer_x Framebuffer x-coordinate to check
-     * @param framebuffer_y Framebuffer y-coordinate to check
-     * @return True if the coordinates are within the touchpad, otherwise false
-     */
-    bool IsWithinTouchscreen(const Layout::FramebufferLayout& layout, unsigned framebuffer_x,
-                             unsigned framebuffer_y);
-
     Layout::FramebufferLayout framebuffer_layout; ///< Current framebuffer layout
 
     WindowConfig config{};        ///< Internal configuration (changes pending for being applied in
@@ -353,6 +356,8 @@ private:
     WindowConfig active_config{}; ///< Internal active configuration
 
     std::shared_ptr<TouchState> touch_state;
+
+    std::atomic_bool is_visible{true};
 
     /**
      * Clip the provided coordinates to be inside the touchscreen area.

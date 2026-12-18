@@ -1,6 +1,6 @@
 // Copyright 2017 Citra Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -43,6 +43,9 @@ public:
 
     /// Submits vertex attributes output from vertex shader
     void SubmitVertex(const AttributeBuffer& input);
+
+    /// Whether no vertices wait for the geometry shader (none is in use, or its input is empty)
+    bool IsEmpty() const;
 
 private:
     VertexHandler vertex_handler;

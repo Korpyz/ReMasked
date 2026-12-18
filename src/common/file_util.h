@@ -1,10 +1,10 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 // Copyright Dolphin Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -154,6 +154,12 @@ bool DeleteDir(const std::string& filename);
 // Renames file srcFullPath to destFullPath, returns true on success
 bool Rename(const std::string& srcFullPath, const std::string& destFullPath);
 
+// Returns true when Rename() atomically replaces an existing destination file on this backend
+[[nodiscard]] bool CanAtomicRename();
+
+// Flushes directory metadata (e.g. after atomic Rename) to stable storage on POSIX/Android RawFS
+bool SyncDirectory(const std::string& path);
+
 // Copies file srcFilename to destFilename, returns true on success
 bool Copy(const std::string& srcFilename, const std::string& destFilename);
 
@@ -215,6 +221,7 @@ bool SetCurrentDir(const std::string& directory);
 void SetUserPath(const std::string& path = "");
 
 void SetCurrentRomPath(const std::string& path);
+[[nodiscard]] std::string GetCurrentRomPath();
 
 // Returns a pointer to a string with a Citra data dir in the user's home
 // directory. To be used in "multi-user" mode (that is, installed).
@@ -306,6 +313,7 @@ public:
         CryptoFile,
         Z3DSWriteIOFile,
         Z3DSReadIOFile,
+        TarIOFile,
 
         MAX,
     };
@@ -335,6 +343,7 @@ public:
             "CryptoFile",
             "Z3DSWriteIOFile",
             "Z3DSReadIOFile",
+            "TarIOFile",
         }};
 
         std::string ret;
@@ -400,6 +409,10 @@ public:
 
     virtual bool Flush() {
         return Forward(&IOFileBase::Flush);
+    }
+
+    virtual bool Sync() {
+        return Forward(&IOFileBase::Sync);
     }
 
     virtual void Clear() {
@@ -627,6 +640,7 @@ public:
     u64 GetSize() const override;
     bool Resize(u64 size) override;
     bool Flush() override;
+    bool Sync() override;
 
     // clear error state
     void Clear() override;
@@ -672,12 +686,17 @@ private:
         ar & flags;
         u64 pos;
         if (Archive::is_saving::value) {
+            if (IsOpen()) {
+                Flush();
+            }
             pos = Tell();
         }
         ar & pos;
         if (Archive::is_loading::value) {
-            Open();
-            Seek(pos, SEEK_SET);
+            if (Open()) {
+                const u64 sz = GetSize();
+                Seek(std::min(pos, sz), SEEK_SET);
+            }
         }
     }
     friend class boost::serialization::access;

@@ -1,16 +1,18 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
 #include <boost/icl/interval_set.hpp>
+#include "video_core/rasterizer_cache/node_pool.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/utils.h"
 
 namespace VideoCore {
 
-using SurfaceRegions = boost::icl::interval_set<PAddr, std::less, SurfaceInterval>;
+using SurfaceRegions =
+    boost::icl::interval_set<PAddr, std::less, SurfaceInterval, NodePoolAllocator>;
 
 struct Material;
 
@@ -83,13 +85,34 @@ public:
 
     void MarkValid(SurfaceInterval interval) {
         invalid_regions.erase(interval);
+        given_regions.insert(interval);
         modification_tick++;
+        validity_epoch++;
     }
 
     void MarkInvalid(SurfaceInterval interval) {
         invalid_regions.insert(interval);
         modification_tick++;
+        validity_epoch++;
     }
+
+    void MarkValid(const SurfaceRegions& regions) {
+        invalid_regions -= regions;
+        given_regions += regions;
+        modification_tick++;
+        validity_epoch++;
+    }
+
+    void MarkInvalid(const SurfaceRegions& regions) {
+        invalid_regions += regions;
+        modification_tick++;
+        validity_epoch++;
+    }
+
+    /// Counts every change of what is valid of any surface. What was found out about surfaces
+    /// holds for as long as it stands still (and no surface comes or goes). Whoever changes
+    /// invalid_regions by hand counts it up as well.
+    static inline u64 validity_epoch = 0;
 
     bool IsFullyInvalid() const {
         auto interval = GetInterval();
@@ -105,8 +128,44 @@ private:
 
 public:
     SurfaceFlagBits flags{};
+    /// Renderers that keep a second image of a surface, to draw into while the first is
+    /// sampled, flip this when the two change places: what was made for one image of the
+    /// surface, a framebuffer for one, is not for the other.
+    bool swapped{};
+    /// A render target that draws into it take as a texture at the pixel each fragment is
+    /// written to. A renderer that has such a draw read the framebuffer has what it draws this
+    /// target with made for that (its render passes, the pipelines of all draws into it), from
+    /// the first such draw until none has come for a while (read_in_place_frame: the frame of
+    /// the last one).
+    bool read_in_place{};
+    u32 read_in_place_frame{};
+    /// Which of its images the surface is in, for a renderer that has a surface change images
+    /// (one that hands the image a picture was drawn into over to whoever shows it and goes on
+    /// in another): what was made for one of them, a framebuffer for one, is not for the others
+    u8 image_slot{};
+    /// Counts the times the surface was given other images than the ones it was in: what was
+    /// made for the old ones, which are destroyed as soon as the GPU is done with them, is not
+    /// for these. A framebuffer for one, and that goes for either of its surfaces.
+    u32 image_generation{};
+    /// The hitch summary in which a draw last sampled the surface (Common::Hitches::
+    /// NoteTextureSampled), to count each texture once a summary
+    u32 sampled_in_summary = ~0u;
+    /// An ETC1 texture whose image holds the guest's blocks, for the GPU to decode when it
+    /// samples them, and not the pixels they decode to: an eighth of the memory, and of what is
+    /// read for every sample. Its rows are stored from the top, the other way up to those of
+    /// every other surface (a block cannot be turned over exactly: the second colour of one in
+    /// differential mode is not always the first's plus a difference that fits), so its uploads
+    /// and copies count rows from the other end and the fragment shader turns the coordinate
+    /// over. The uploads are of the blocks (TranscodeETC1). Set by the backend that can.
+    bool keeps_etc_blocks{};
     const Material* material = nullptr;
     SurfaceRegions invalid_regions;
+    /// What of the surface was valid at some time: the part its image on the host has been
+    /// given contents for, by a load, a copy, a clear or a draw. The rest of the image is as
+    /// it was made, with nothing ever written to it, and must not be handed to the GPU to
+    /// read or to draw into like that (see RasterizerCache::ValidateSurface). Whoever takes
+    /// from invalid_regions by hand adds here as well.
+    SurfaceRegions given_regions;
     u32 fill_size = 0;
     std::array<u8, 4> fill_data{};
     u64 modification_tick = 1;

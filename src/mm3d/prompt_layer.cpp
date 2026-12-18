@@ -135,7 +135,7 @@ bool PromptLayer::Begin(unsigned w, unsigned h, float depth_clear, bool reset_de
         }
     });
     manager.BeginRendering(Vulkan::RenderPass{.framebuffer=framebuffer, .render_pass=pass,
-        .render_area={{0,0},{w,h}}, .clear={}, .do_clear=0});
+        .render_area={{0,0},{w,h}}, .clears={}, .do_clear=0});
     visible = true;
     return true;
 }

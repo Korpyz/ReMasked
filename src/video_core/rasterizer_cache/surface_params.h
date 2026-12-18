@@ -1,6 +1,6 @@
-// Copyright 2022 Citra Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -8,6 +8,7 @@
 #include "common/math_util.h"
 #include "video_core/custom_textures/custom_format.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
+#include "video_core/rasterizer_cache/surface_scale.h"
 
 namespace VideoCore {
 
@@ -54,7 +55,7 @@ public:
     u32 LevelOf(PAddr addr) const;
 
     /// Returns a string identifier of the params object
-    std::string DebugName(bool scaled, bool custom = false) const noexcept;
+    std::string DebugName(bool scaled, bool custom = false, u8 sample_count = 1) const noexcept;
 
     bool operator==(const SurfaceParams& other) const noexcept;
 
@@ -66,12 +67,26 @@ public:
         return VideoCore::GetFormatBpp(pixel_format);
     }
 
+    [[nodiscard]] SurfaceScale Scaling() const noexcept {
+        return {res_scale, half_scale_x, half_scale_y};
+    }
+
+    /// Whether the host's image is of another size than the guest's: at a resolution scale, or
+    /// at the console's own with half of it along an axis (fewer host pixels than guest pixels)
+    [[nodiscard]] bool IsScaled() const noexcept {
+        return !res_scale.IsNative() || half_scale_x || half_scale_y;
+    }
+
     [[nodiscard]] u32 GetScaledWidth() const noexcept {
-        return width * res_scale;
+        return Scaling().X(width);
     }
 
     [[nodiscard]] u32 GetScaledHeight() const noexcept {
-        return height * res_scale;
+        return Scaling().Y(height);
+    }
+
+    [[nodiscard]] u8 GetSampleCount() const noexcept {
+        return sample_count;
     }
 
     [[nodiscard]] Common::Rectangle<u32> GetRect(u32 level = 0) const noexcept {
@@ -106,7 +121,13 @@ public:
     u32 height = 0;
     u32 stride = 0;
     u32 levels = 1;
-    u32 res_scale = 1;
+    Common::ResolutionScale res_scale;
+    u8 sample_count = 1;
+    /// The surface has half of res_scale along this axis. Set for render targets that the guest
+    /// shrinks to half size in that direction when it displays them (its form of anti-aliasing),
+    /// where the full scale would render samples that never reach the screen.
+    bool half_scale_x = false;
+    bool half_scale_y = false;
 
     bool is_tiled = false;
     TextureType texture_type = TextureType::Texture2D;

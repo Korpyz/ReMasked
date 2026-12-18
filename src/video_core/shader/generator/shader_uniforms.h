@@ -1,9 +1,10 @@
-// Copyright 2023-2025 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <array>
 #include "common/vector_math.h"
 #include "video_core/pica/regs_lighting.h"
 
@@ -18,7 +19,11 @@ struct LightSrc {
     alignas(16) Common::Vec3f specular_1;
     alignas(16) Common::Vec3f diffuse;
     alignas(16) Common::Vec3f ambient;
+    /// Where the light is. For a directional light: the direction to it, of length one, with
+    /// the length it had in position_length (the same for every fragment, so it is worked
+    /// out when the light is set, not by the shader).
     alignas(16) Common::Vec3f position;
+    f32 position_length;
     alignas(16) Common::Vec3f spot_direction; // negated
     f32 dist_atten_bias;
     f32 dist_atten_scale;
@@ -61,9 +66,13 @@ struct FSUniformData {
     alignas(16) Common::Vec3f tex_lod_bias;
     alignas(16) Common::Vec4f tex_border_color[3];
     alignas(16) Common::Vec4f blend_color;
+    /// Width and height of the host texture of each unit in x and y, for the level of detail
+    /// and for looking up a shadow map, and one divided by them in z and w.
+    /// Vulkan with generated SPIR-V only; the GLSL shaders ask the texture and do not declare it.
+    alignas(16) Common::Vec4f tex_size[3];
 };
 
-static_assert(sizeof(FSUniformData) == 0x530,
+static_assert(sizeof(FSUniformData) == 0x560,
               "The size of the UniformData does not match the structure in the shader");
 static_assert(sizeof(FSUniformData) < 16384,
               "UniformData structure must be less than 16kb as per the OpenGL spec");
@@ -71,13 +80,36 @@ static_assert(sizeof(FSUniformData) < 16384,
 struct VSUniformData {
     u32 enable_clip1;
     u32 flip_viewport;
-    // Occupies std140 padding before clip_coef; identity outside the Vulkan experiment.
+    /// The PICA's depth mapping, for the geometry shader of a draw with W-buffering (see
+    /// ExtraFixedGSConfig). In what was padding before clip_coef: a shader that does not
+    /// declare them finds everything else where it was.
+    float depth_scale;
+    float depth_offset;
+    alignas(16) Common::Vec4f clip_coef;
+#ifdef ENABLE_FREECAM
+    alignas(16) std::array<Common::Vec4f, 4> freecam_matrix{
+        Common::Vec4f{1.f, 0.f, 0.f, 0.f},
+        Common::Vec4f{0.f, 1.f, 0.f, 0.f},
+        Common::Vec4f{0.f, 0.f, 1.f, 0.f},
+        Common::Vec4f{0.f, 0.f, 0.f, 1.f},
+    };
+    u32 freecam_skip_2d{1};
+#endif
+    /// For a top screen shown at another shape than the console's 5:3: what a vertex's clip
+    /// coordinates are multiplied by, x and y for one with perspective, z (applied to y) for
+    /// one without. All ones where nothing is to change. See Pica::PicaCore::DecideWideScales.
+    /// Last, as only shaders made for that have it.
+    alignas(16) Common::Vec4f wide{1.f, 1.f, 1.f, 0.f};
     float clip_scale_x = 1.f;
     float clip_scale_y = 1.f;
-    alignas(16) Common::Vec4f clip_coef;
 };
-static_assert(sizeof(VSUniformData) == 32,
+#ifdef ENABLE_FREECAM
+static_assert(sizeof(VSUniformData) == 144,
               "The size of the VSUniformData does not match the structure in the shader");
+#else
+static_assert(sizeof(VSUniformData) == 64,
+              "The size of the VSUniformData does not match the structure in the shader");
+#endif
 static_assert(sizeof(VSUniformData) < 16384,
               "VSUniformData structure must be less than 16kb as per the OpenGL spec");
 
@@ -90,9 +122,12 @@ struct VSPicaUniformData {
 
     u32 b;
     alignas(16) std::array<Common::Vec4u, 4> i;
-    alignas(16) std::array<Common::Vec4f, 96> f;
+    /// The 96 float uniforms, and after them (1, 1, 1, 1): what a read relative to an address
+    /// register gives where it comes to no uniform. A shader then takes the lower of the index
+    /// and 96, where it would compare and pick each component.
+    alignas(16) std::array<Common::Vec4f, 97> f;
 };
-static_assert(sizeof(VSPicaUniformData) == 1616,
+static_assert(sizeof(VSPicaUniformData) == 1632,
               "The size of the VSPicaUniformData does not match the structure in the shader");
 static_assert(sizeof(VSPicaUniformData) < 16384,
               "VSPicaUniformData structure must be less than 16kb as per the OpenGL spec");

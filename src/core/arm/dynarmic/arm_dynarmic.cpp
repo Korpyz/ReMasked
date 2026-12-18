@@ -1,3 +1,4 @@
+#include "mm3d/glare_depth.h"
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/interpolation_performance.h"
 #endif
@@ -45,6 +46,7 @@
 #include "mm3d/world_map_prompt.h"
 #include "mm3d/menu_tabs.h"
 #include "mm3d/pause_capture.h"
+#include "video_core/gpu.h"
 #include "mm3d/native_notebook.h"
 #include "mm3d/native_file_select.h"
 #include "mm3d/file_select_interpolation.h"
@@ -138,6 +140,7 @@ public:
     ~DynarmicUserCallbacks() = default;
 
 #ifdef ENABLE_MM3D_PRESENTATION
+    static constexpr u32 VisibilityDepthRead = 0xfff960;
     MM3D::FormCamera::Hook form_camera;
     MM3D::CameraDistance::Orbit camera_distance_orbit;
     MM3D::FormCamera::ArrivalLens arrival_lens;
@@ -230,6 +233,16 @@ public:
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
         const auto instruction=memory.Read32OrNullopt(vaddr);
 #ifdef ENABLE_MM3D_PRESENTATION
+        if (vaddr == 0x183e98 && instruction == 0xe7920100) {
+            const auto process = parent.system.Kernel().GetCurrentProcess();
+            if (process && process->codeset &&
+                MM3D::RomRegion::UsesRemaskedPresentation(process->codeset->program_id) &&
+                memory.Read32OrNullopt(0x183e9c) == 0xe3d004ff &&
+                memory.Read32OrNullopt(0x183edc) == 0xdaffffbb &&
+                memory.Read32OrNullopt(0x183f04) == 0xe5810000) {
+                return 0xef000000 | VisibilityDepthRead;
+            }
+        }
         if(instruction&&MM3D::ScreenShrink::Instruction(vaddr,*instruction)!=*instruction) {
             struct CodeMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} code{memory};
             const auto process=parent.system.Kernel().GetCurrentProcess();
@@ -652,6 +665,28 @@ public:
 
     void CallSVC(std::uint32_t swi) override {
 #ifdef ENABLE_MM3D_PRESENTATION
+        if (swi == VisibilityDepthRead) {
+            auto& regs = parent.jit->Regs();
+            const VAddr addr = regs[2] + (regs[0] << 2);
+            if (addr >= Memory::VRAM_VADDR && addr < Memory::VRAM_VADDR_END && !(addr & 3)) {
+                using namespace MM3D::GlareDepth;
+                const PAddr physical = addr - Memory::VRAM_VADDR + Memory::VRAM_PADDR;
+                if (const auto value = mailbox.Read(physical)) {
+                    regs[0] = *value;
+                    return;
+                }
+                // A moving query can enter a new tile before its asynchronous copy arrives.
+                // Resolve the tile once for all nine samples in the visibility test.
+                const u32 offset = physical % TileBytes;
+                Tile bytes{};
+                memory.ReadBlock(addr - offset, bytes.data(), bytes.size());
+                mailbox.Publish(physical - offset, bytes, 0);
+                std::memcpy(&regs[0], bytes.data() + offset, sizeof(u32));
+                return;
+            }
+            regs[0] = memory.Read32(addr);
+            return;
+        }
         if(swi==MM3D::ScreenShrink::GuardSVC) {
             auto& regs=parent.jit->Regs();
             regs[15]=MM3D::ScreenShrink::Guard(regs[5],regs[0],parent.jit->Cpsr(),regs[3]);
@@ -1178,10 +1213,12 @@ public:
         if(swi>=MM3D::PauseCapture::FirstSVC&&swi<MM3D::PauseCapture::FirstSVC+3) {
             struct ReadMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
             auto& regs=parent.jit->Regs();
+            // Guest pause hooks access the same surfaces as the GPU decoder.
+            const auto wait_for_decoder = [&] { parent.system.GPU().WaitIdle(); };
             switch(swi-MM3D::PauseCapture::FirstSVC) {
-            case 0: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Convert(guest,regs[7],regs[8],regs[4],regs[5]);regs[0]=regs[7]+(regs[8]<<2);break;
-            case 1: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Bind(guest,regs[3],regs[2]);regs[12]=regs[0]+0x1c;break;
-            case 2: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Reset();regs[4]=regs[0];break;
+            case 0: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Convert(guest,regs[7],regs[8],regs[4],regs[5],wait_for_decoder);regs[0]=regs[7]+(regs[8]<<2);break;
+            case 1: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Bind(guest,regs[3],regs[2],wait_for_decoder);regs[12]=regs[0]+0x1c;break;
+            case 2: if(!menu_backdrop.HasRetainedCapture())pause_capture_hook.Reset(wait_for_decoder);regs[4]=regs[0];break;
             }
             return;
         }

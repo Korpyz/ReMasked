@@ -1,6 +1,6 @@
 // Copyright 2022-2024 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #version 450 core
 #extension GL_ARB_separate_shader_objects : enable
@@ -22,11 +22,11 @@ const mat3 r = mat3(-0.011,-0.032,-0.007,
 
 layout (push_constant, std140) uniform DrawInfo {
     mat4 modelview_matrix;
-    vec4 i_resolution;
-    vec4 o_resolution;
+    vec4 screen_area;
+    vec4 image_size;
     int screen_id_l;
     int screen_id_r;
-    int layer;
+    float output_rows;
     int reverse_interlaced;
 };
 

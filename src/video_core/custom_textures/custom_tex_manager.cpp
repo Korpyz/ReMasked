@@ -1,7 +1,8 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
+#include <chrono>
 #include <json.hpp>
 #include "common/file_util.h"
 #include "common/literals.h"
@@ -94,9 +95,16 @@ void CustomTexManager::TickFrame() {
             return;
         }
         switch (it->material->state) {
-        case DecodeState::Decoded:
+        case DecodeState::Decoded: {
+            const auto start = std::chrono::steady_clock::now();
             it->func();
+            const auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            if (ms >= 4.0) {
+                LOG_INFO(Render, "Transition probe async upload {:.2f} ms", ms);
+            }
             num_uploads++;
+            }
             [[fallthrough]];
         case DecodeState::Failed:
             it = async_uploads.erase(it);
@@ -322,8 +330,17 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
 
 bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
     if (!async_custom_loading) {
+        const auto start = std::chrono::steady_clock::now();
         material->LoadFromDisk(flip_png_files);
-        return upload();
+        const auto decoded = std::chrono::steady_clock::now();
+        const bool result = upload();
+        const auto end = std::chrono::steady_clock::now();
+        if (end - start >= std::chrono::milliseconds(4)) {
+            LOG_INFO(Render, "Transition probe sync decode {:.2f} ms upload {:.2f} ms",
+                     std::chrono::duration<double, std::milli>(decoded - start).count(),
+                     std::chrono::duration<double, std::milli>(end - decoded).count());
+        }
+        return result;
     }
     if (material->IsUnloaded()) {
         material->state = DecodeState::Pending;

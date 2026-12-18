@@ -100,6 +100,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
 #endif
 
+    if (gpu) {
+        gpu->DeliverInterrupts();
+    }
+
     Signal signal{Signal::None};
     u32 param{};
     {
@@ -258,6 +262,15 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             cpu_core->PrepareReschedule();
             kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
             max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+        }
+        if (gpu && gpu->HasPendingWork() && !gpu->CompletesEarly()) {
+            const bool runnable = std::ranges::any_of(cpu_cores, [&](const auto& cpu) {
+                return kernel->GetThreadManager(cpu->GetID()).GetCurrentThread() != nullptr;
+            });
+            if (!runnable) {
+                gpu->WaitIdle(VideoCore::GPU::WaitReason::NothingToRun);
+                return status;
+            }
         }
         for (auto& cpu_core : cpu_cores) {
             cpu_core->GetTimer().SetNextSlice(max_slice);
@@ -471,7 +484,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     cheat_engine.LoadCheatFile(title_id);
     cheat_engine.Connect(process->process_id);
 
-    perf_stats = std::make_unique<PerfStats>(title_id);
+    perf_stats = std::make_unique<PerfStats>(title_id, gpu->VBlankTicks());
 
     if (Settings::values.dump_textures) {
         custom_tex_manager->PrepareDumping(title_id);

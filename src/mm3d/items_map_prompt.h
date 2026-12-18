@@ -35,8 +35,9 @@ inline float BobY(std::int64_t guest_us) {
     return phase<=.5f?4.f*phase:4.f*(1.f-phase);
 }
 template<class M> bool NotebookHintAvailable(M& m,U32 map) {
+    if (!GearMenu::enabled.load() || !Pointer(map, 0x794)) return false;
     const auto notebook=m.Read(0x656b08);
-    return GearMenu::enabled.load() && notebook && Pointer(*notebook,0x7b0) &&
+    return notebook && Pointer(*notebook,0x7b0) &&
         m.Read(*notebook)==MenuPageSwitch::NotebookVtable && MenuPageSwitch::NotebookCodeMatches(m) &&
         (m.Read(0x7751d8+0x1f8).value_or(0)&(1u<<18)) &&
         MenuPageSwitch::Byte(m,map+0x78e)==0;
@@ -114,7 +115,8 @@ struct Hook {
         // Region6 (the early-game no-map view) skips UpWorldMapHud entirely,
         // but still submits owner+20 SubMenuTitle in pass2. Attach there only
         // in that state so navigation survives without duplicating the prompt.
-        const bool active=(!notebook||NotebookHintAvailable(m,map.owner))&&enabled&&map.valid&&mode&&map.pass==(*mode?3u:2u)&&
+        const bool active=enabled&&map.valid&&mode&&map.pass==(*mode?3u:2u)&&
+            (!notebook||NotebookHintAvailable(m,map.owner))&&
             m.Read(map.controller+8)==map.owner&&
             (*mode?(layout==map.panel&&std::find(map.routed.begin(),map.routed.end(),layout)!=map.routed.end()):
                    no_world_map?(m.Read(map.owner+0x20)==layout&&LayoutNamed(m,layout,"SubMenuTitle")):

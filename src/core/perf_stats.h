@@ -1,6 +1,6 @@
 // Copyright 2017-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <mutex>
 #include "common/bit_field.h"
 #include "common/common_types.h"
@@ -21,7 +22,7 @@ namespace Core {
  */
 class PerfStats {
 public:
-    explicit PerfStats(u64 title_id);
+    PerfStats(u64 title_id, s64 vblank_ticks);
     ~PerfStats();
 
     using Clock = std::chrono::high_resolution_clock;
@@ -96,6 +97,12 @@ public:
      */
     double GetMeanFrametime() const;
 
+    /// Gets the host time spent on the last system frame, without the frame limiter wait.
+    Clock::duration GetLastSystemFrameTime() const;
+
+    /// Gets the number of game frames since the emulation started.
+    u64 GetGameFrameCount() const;
+
     /**
      * Gets the ratio between walltime and the emulated time of the previous system frame. This is
      * useful for scaling inputs or outputs moving between the two time domains.
@@ -128,6 +135,7 @@ private:
 
     /// Title ID for the game that is running. 0 if there is no game running yet
     u64 title_id{0};
+    const double expected_frame_seconds;
     /// Current index for writing to the perf_history array
     std::size_t current_index{0};
     /// Stores an hour of historical frametime data useful for processing and tracking performance
@@ -145,6 +153,8 @@ private:
     u32 system_frames = 0;
     /// Cumulative number of game frames (GSP frame submissions) since last reset
     u32 game_frames = 0;
+    /// Number of game frames since the emulation started, without resets.
+    u64 total_game_frames = 0;
     /// Cumulative number of transmitted artic base traffic
     std::atomic<u32> artic_transmitted = 0;
     // System events that affect performance
@@ -158,11 +168,22 @@ private:
     Clock::time_point frame_begin = reset_point;
     /// Total visible duration (including frame-limiting, etc.) of the previous system frame
     Clock::duration previous_frame_length = Clock::duration::zero();
+    /// Duration of the last system frame, from BeginSystemFrame to EndSystemFrame
+    Clock::duration last_system_frame_time = Clock::duration::zero();
     /// Visible duration for the frame prior to previous_frame_length
     Clock::duration previous_previous_frame_length = Clock::duration::zero();
 
+    /// One system call in this many is timed and stands for the others, see
+    /// BeginSVCProcessing
+    static constexpr u32 SVC_SAMPLE_INTERVAL = 64;
+    u32 svc_count = 0;
+    u32 svc_sample_interval = SVC_SAMPLE_INTERVAL;
+    bool svc_timed = false;
+    /// The time of the system calls that were timed, and of requests to services in them
     Clock::time_point start_svc_time = reset_point;
     Clock::duration accumulated_svc_time = Clock::duration::zero();
+    /// The GPU command processing inside the system calls that were timed
+    Clock::duration accumulated_gpu_time_in_timed_svc = Clock::duration::zero();
 
     Clock::time_point start_ipc_time = reset_point;
     Clock::duration accumulated_ipc_time = Clock::duration::zero();
@@ -183,6 +204,20 @@ public:
 
     void DoFrameLimiting(std::chrono::microseconds current_system_time_us);
 
+    /// The emulated time between the last two calls of DoFrameLimiting, and how long the
+    /// host worked for it (the limiter's own waiting left out)
+    std::chrono::microseconds LastIntervalEmulated() const {
+        return last_interval_emulated;
+    }
+    std::chrono::microseconds LastIntervalWork() const {
+        return last_interval_work;
+    }
+    /// How much of LastIntervalWork the calling thread was running, the rest being waits.
+    /// Zero where the system does not tell.
+    std::chrono::microseconds LastIntervalCpu() const {
+        return last_interval_cpu;
+    }
+
     bool IsFrameAdvancing() const;
     /**
      * Sets whether frame advancing is enabled or not.
@@ -193,7 +228,44 @@ public:
     void AdvanceFrame();
     void WaitOnce();
 
+    using WaitCallback = std::function<void(std::chrono::steady_clock::time_point deadline)>;
+
+    /**
+     * Sets a function the emulation thread calls instead of sleeping when the frame limiter
+     * blocks (frame limiting sleeps and frame advance waits). It must return at the deadline,
+     * and may do work on the emulation thread while waiting.
+     */
+    void SetWaitCallback(WaitCallback callback);
+
+    /**
+     * Scales the speed the emulation is limited to, for the presentation backend to keep
+     * emulated VBlanks in step with the refreshes of the display. 1 for the configured speed.
+     */
+    void SetPacingScale(double scale) {
+        pacing_scale.store(scale, std::memory_order_relaxed);
+    }
+
+    double GetPacingScale() const {
+        return pacing_scale.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * How fast emulated time has been passing lately, relative to real time: 1 when the
+     * emulation keeps up, less when it does not. Measured over a second or so in a way that
+     * leaves out the odd long frame: only being slow most of the time counts as slow.
+     */
+    double GetEmulationSpeed() const {
+        return emulation_speed.load(std::memory_order_relaxed);
+    }
+
 private:
+    void WaitForFrameAdvance();
+    /// `limit` is the speed the emulation is held to, zero if it is not held to any
+    void MeasureSpeed(Clock::time_point now, std::chrono::microseconds emulated_time,
+                      bool on_schedule, double limit);
+
+    WaitCallback wait_callback;
+
     /// Emulated system time (in microseconds) at the last limiter invocation
     std::chrono::microseconds previous_system_time_us{0};
     /// Walltime at the last limiter invocation
@@ -201,9 +273,27 @@ private:
 
     /// Accumulated difference between walltime and emulated time
     std::chrono::microseconds frame_limiting_delta_err{0};
+    std::chrono::microseconds last_interval_emulated{0};
+    std::chrono::microseconds last_interval_work{0};
+    std::chrono::microseconds last_interval_cpu{0};
+    std::chrono::microseconds previous_cpu_time{0};
 
     /// Whether to use frame advancing (i.e. frame by frame)
     std::atomic_bool frame_advancing_enabled;
+
+    /// Factor on the speed limit, see SetPacingScale
+    std::atomic<double> pacing_scale{1.0};
+
+    // Measuring the speed of the emulation: over stretches of emulated frames that begin and
+    // end where the emulation is least behind
+    std::atomic<double> emulation_speed{1.0};
+    Clock::time_point speed_stretch_start{};
+    std::chrono::microseconds speed_stretch_emulated{0};
+    Clock::time_point speed_previous_frame{};
+    std::array<double, 8> speed_frame_times{};
+    std::size_t speed_frame_count = 0;
+    std::array<double, 9> speed_stretches{};
+    std::size_t speed_stretch_count = 0;
 
     /// Event to advance the frame when frame advancing is enabled
     Common::Event frame_advance_event;

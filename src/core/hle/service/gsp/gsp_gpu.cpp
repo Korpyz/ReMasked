@@ -19,6 +19,7 @@
 #include "core/hle/result.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/memory.h"
+#include "video_core/frame_liveness.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_debugger.h"
 #include "video_core/pica/pica_core.h"
@@ -477,8 +478,8 @@ void GSP_GPU::SignalInterruptForThread(InterruptId interrupt_id, u32 thread_id, 
 #endif
 
         if (perf_recorder.IsEnabled()) {
-            constexpr u64 nanoseconds_per_frame = static_cast<u64>(
-                ((static_cast<double>(VideoCore::FRAME_TICKS) / BASE_CLOCK_RATE_ARM11) * 1e9));
+            const u64 nanoseconds_per_frame = static_cast<u64>(
+                ((static_cast<double>(system.GPU().VBlankTicks()) / BASE_CLOCK_RATE_ARM11) * 1e9));
 
             perf_recorder.UpdateTime(interrupt_id, nanoseconds_per_frame);
         }
@@ -679,8 +680,11 @@ void GSP_GPU::TriggerCmdReqQueue(Kernel::HLERequestContext& ctx) {
 
         // Decode and execute command
         system.perf_stats->BeginGPUProcessing();
-        gpu.Execute(command);
+        const Result result = gpu.Submit(command);
         system.perf_stats->EndGPUProcessing();
+        if (result.IsError()) {
+            LOG_ERROR(Service_GSP, "GPU command {} failed: {:08X}", u32(command.id.Value()), result.raw);
+        }
 
         if (command.stop) {
             command_buffer->status.Assign(CommandBuffer::STATUS_STOPPED);
@@ -934,6 +938,7 @@ Result GSP_GPU::AcquireGpuRight(const Kernel::HLERequestContext& ctx,
     auto& gpu = system.GPU();
     gpu.ApplyPerProgramSettings(process->codeset->program_id);
     gpu.GetRightEyeDisabler().SetEnabled(right_eye_disable_allow);
+    gpu.GetFrameLiveness().SetAllowed(right_eye_disable_allow);
     gpu.PicaCore().vs_setup.SetRequiresShaderFixup(requires_shader_fixup);
     gpu.PicaCore().gs_setup.SetRequiresShaderFixup(requires_shader_fixup);
 

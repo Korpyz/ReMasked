@@ -1,6 +1,6 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <string_view>
 #include <utility>
@@ -87,11 +87,14 @@ void LogSettings() {
 
     LOG_INFO(Config, "Azahar Configuration:");
     log_setting("Core_UseCpuJit", values.use_cpu_jit.GetValue());
+    log_setting("Core_UseFastInterp", values.use_fastinterp.GetValue());
+    log_setting("Core_UseNativeExecution", values.use_native_execution.GetValue());
     log_setting("Core_CPUClockPercentage", values.cpu_clock_percentage.GetValue());
     log_setting("Controller_UseArticController", values.use_artic_base_controller.GetValue());
     log_setting("Renderer_UseGLES", values.use_gles.GetValue());
     log_setting("Renderer_GraphicsAPI", GetGraphicsAPIName(values.graphics_api.GetValue()));
     log_setting("Renderer_AsyncShaders", values.async_shader_compilation.GetValue());
+    log_setting("Renderer_StandInShaders", static_cast<u32>(values.stand_in_shaders.GetValue()));
     log_setting("Renderer_AsyncPresentation", values.async_presentation.GetValue());
     log_setting("Renderer_SpirvShaderGen", values.spirv_shader_gen.GetValue());
     log_setting("Renderer_DisableSpirvOptimizer", values.disable_spirv_optimizer.GetValue());
@@ -101,15 +104,28 @@ void LogSettings() {
     log_setting("Renderer_ShadersAccurateMul", values.shaders_accurate_mul.GetValue());
     log_setting("Renderer_UseShaderJit", values.use_shader_jit.GetValue());
     log_setting("Renderer_UseResolutionFactor", values.resolution_factor.GetValue());
+    log_setting("Renderer_BottomResolutionFactor", values.bottom_resolution_factor.GetValue());
+    log_setting("Renderer_DynamicResolution", values.dynamic_resolution.GetValue());
+    log_setting("Renderer_SampleCount", values.antialiasing.GetValue());
     log_setting("Renderer_UseIntegerScaling", values.use_integer_scaling.GetValue());
     log_setting("Renderer_FrameLimit", values.frame_limit.GetValue());
     log_setting("Renderer_VSyncNew", values.use_vsync.GetValue());
     log_setting("Renderer_SkipDuplicateFrames", values.use_skip_duplicate_frames.GetValue());
+    log_setting("Renderer_UseLimitFramesAheadOfGPU",
+                values.use_limit_frames_ahead_of_gpu.GetValue());
     log_setting("Renderer_PostProcessingShader", values.pp_shader_name.GetValue());
+    log_setting("Renderer_ShaderPreset", values.shader_preset.GetValue());
     log_setting("Renderer_FilterMode", values.filter_mode.GetValue());
+    log_setting("Renderer_ScreenUpscaling", values.screen_upscaling.GetValue());
+    log_setting("Renderer_ScreenUpscalingSharpness", values.screen_upscaling_sharpness.GetValue());
+    log_setting("Renderer_ScreenUpscalingBottom", values.screen_upscaling_bottom.GetValue());
+    log_setting("Renderer_ScreenSupersampling", values.screen_supersampling.GetValue());
+    log_setting("Renderer_OutputResolution", values.output_resolution.GetValue());
     log_setting("Renderer_TextureFilter", GetTextureFilterName(values.texture_filter.GetValue()));
     log_setting("Renderer_TextureSampling",
                 GetTextureSamplingName(values.texture_sampling.GetValue()));
+    log_setting("Mods_FpsMod", values.fps_mod.GetValue());
+    log_setting("Mods_ExternalMods", values.external_mods.GetValue());
     log_setting("Renderer_DelayGameRenderThreadUs", values.delay_game_render_thread_us.GetValue());
     log_setting("Renderer_Simulate3DSGPUTimings", values.simulate_3ds_gpu_timings.GetValue());
     log_setting("Renderer_DisableRightEyeRender", values.disable_right_eye_render.GetValue());
@@ -125,6 +141,8 @@ void LogSettings() {
     log_setting("Layout_LayoutOption", values.layout_option.GetValue());
     log_setting("Layout_PortraitLayoutOption", values.portrait_layout_option.GetValue());
     log_setting("Layout_SecondaryDisplayLayout", values.secondary_display_layout.GetValue());
+    log_setting("Layout_AspectRatio", values.aspect_ratio.GetValue());
+    log_setting("Layout_WideTopScreen", values.wide_top_screen.GetValue());
     log_setting("Layout_SwapScreen", values.swap_screen.GetValue());
     log_setting("Layout_UprightScreen", values.upright_screen.GetValue());
     log_setting("Layout_ScreenGap", values.screen_gap.GetValue());
@@ -139,6 +157,9 @@ void LogSettings() {
     log_setting("Audio_Emulation", GetAudioEmulationName(values.audio_emulation.GetValue()));
     log_setting("Audio_OutputType", values.output_type.GetValue());
     log_setting("Audio_OutputDevice", values.output_device.GetValue());
+#ifdef ENABLE_QT
+    log_setting("Audio_BypassAudioEffects", values.bypass_audio_effects.GetValue());
+#endif
     log_setting("Audio_InputType", values.input_type.GetValue());
     log_setting("Audio_InputDevice", values.input_device.GetValue());
     log_setting("Audio_EnableAudioStretching", values.enable_audio_stretching.GetValue());
@@ -169,6 +190,7 @@ void LogSettings() {
     log_setting("Debugging_UseGdbstub", values.use_gdbstub.GetValue());
     log_setting("Debugging_GdbstubPort", values.gdbstub_port.GetValue());
     log_setting("Debugging_InstantDebugLog", values.instant_debug_log.GetValue());
+    log_setting("Debugging_GameCardReadTiming", values.game_card_read_timing.GetValue());
     log_setting("Debugging_ToggleUniqueDataConsoleType",
                 values.toggle_unique_data_console_type.GetValue());
     log_setting("Debugging_EnableExceptionHandler", values.enable_exception_handler.GetValue());
@@ -211,13 +233,18 @@ void RestoreGlobalState(bool is_powered_on) {
     values.physical_device.SetGlobal(true);
     values.spirv_shader_gen.SetGlobal(true);
     values.async_shader_compilation.SetGlobal(true);
+    values.stand_in_shaders.SetGlobal(true);
     values.async_presentation.SetGlobal(true);
     values.use_hw_shader.SetGlobal(true);
     values.use_disk_shader_cache.SetGlobal(true);
     values.shaders_accurate_mul.SetGlobal(true);
     values.use_vsync.SetGlobal(true);
     values.use_skip_duplicate_frames.SetGlobal(true);
+    values.use_limit_frames_ahead_of_gpu.SetGlobal(true);
     values.resolution_factor.SetGlobal(true);
+    values.bottom_resolution_factor.SetGlobal(true);
+    values.dynamic_resolution.SetGlobal(true);
+    values.antialiasing.SetGlobal(true);
     values.use_integer_scaling.SetGlobal(true);
     values.frame_limit.SetGlobal(true);
     values.texture_filter.SetGlobal(true);
@@ -240,8 +267,14 @@ void RestoreGlobalState(bool is_powered_on) {
     values.swap_eyes_3d.SetGlobal(true);
     values.factor_3d.SetGlobal(true);
     values.filter_mode.SetGlobal(true);
+    values.screen_upscaling.SetGlobal(true);
+    values.screen_upscaling_sharpness.SetGlobal(true);
+    values.screen_upscaling_bottom.SetGlobal(true);
+    values.screen_supersampling.SetGlobal(true);
+    values.output_resolution.SetGlobal(true);
     values.pp_shader_name.SetGlobal(true);
     values.anaglyph_shader_name.SetGlobal(true);
+    values.shader_preset.SetGlobal(true);
     values.dump_textures.SetGlobal(true);
     values.custom_textures.SetGlobal(true);
     values.preload_textures.SetGlobal(true);
@@ -251,10 +284,24 @@ void RestoreGlobalState(bool is_powered_on) {
 /// Gets the graphics API that should be used; not necessarily one set in settings
 Settings::GraphicsAPI GetWorkingGraphicsAPI() {
     auto graphics_api = Settings::values.graphics_api.GetValue();
-#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO) && defined(ENABLE_OPENGL)
     if (AndroidUtils::IsUsingAngleForOpenGL()) {
         graphics_api = Settings::GraphicsAPI::Vulkan;
     }
+#endif
+#if defined(ENABLE_VULKAN)
+    // What is set to a renderer this build is made without runs with Vulkan: a setting of
+    // OpenGL kept from an earlier build, in a build that has no OpenGL renderer
+#if !defined(ENABLE_OPENGL)
+    if (graphics_api == Settings::GraphicsAPI::OpenGL) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
+#if !defined(ENABLE_SOFTWARE_RENDERER)
+    if (graphics_api == Settings::GraphicsAPI::Software) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
 #endif
     return graphics_api;
 }

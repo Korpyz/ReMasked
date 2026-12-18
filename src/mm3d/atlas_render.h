@@ -44,20 +44,23 @@ inline bool Overlaps(const Uniforms& a,const Uniforms& b) {
     return false;
 }
 // Specialize only the runtime Vulkan shader variant, leaving upstream shader caches intact.
-inline std::string Shader(std::string source) {
+inline std::string Shader(std::string source, std::size_t atlas_offset = 0) {
     const auto block=source.find("vec4 blend_color;");
     const auto main=source.find("void main() {");
     if(block==std::string::npos || main==std::string::npos) throw std::runtime_error("Atlas shader interface changed");
     source.insert(main+13,R"(
     bool atlas_selected = false;
     vec2 atlas_uv = vec2(texcoord0.x, 1.0 - texcoord0.y);
-    for (int i=0; i<mm3d_atlas_info.x; ++i) {
+    for (int i=0; i<clamp(mm3d_atlas_info.x, 0, 64); ++i) {
         vec4 r = mm3d_atlas_regions[i];
         atlas_selected = atlas_selected || (all(greaterThanEqual(atlas_uv,r.xy)) && all(lessThan(atlas_uv,r.zw)));
     }
     if (mm3d_atlas_info.x > 0 && (mm3d_atlas_info.y != 0 ? atlas_selected : !atlas_selected)) discard;
 )");
-    source.insert(block+17,"\n    ivec4 mm3d_atlas_info;\n    vec4 mm3d_atlas_regions[64];\n    ivec4 mm3d_pause_info;\n");
+    // RF appends texture dimensions to its host uniform block for SPIR-V.
+    // The base GLSL shader omits those fields. Match the upload offset explicitly.
+    const auto placement = atlas_offset ? "layout(offset = " + std::to_string(atlas_offset) + ") " : "";
+    source.insert(block+17,"\n    " + placement + "ivec4 mm3d_atlas_info;\n    vec4 mm3d_atlas_regions[64];\n    ivec4 mm3d_pause_info;\n");
     for(unsigned unit=0;unit<3;++unit) {
         // Cube/shadow tex0 has a different sampler signature; it never qualifies.
         if(unit==0&&source.find("uniform sampler2D tex0;")==std::string::npos)continue;

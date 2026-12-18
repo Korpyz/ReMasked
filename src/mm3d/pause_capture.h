@@ -41,14 +41,17 @@ struct Backend {
 inline std::atomic<Backend*> backend{nullptr};
 struct Hook {
     U32 manager=0;
-    template<class M> void Convert(M& m,U32 owner,U32 index,U32 eye,U32 mode) {
+    template<class M, class Wait> void Convert(M& m,U32 owner,U32 index,U32 eye,U32 mode, Wait wait) {
         if(mode!=1||eye>1||index>1||owner<0x100000||owner>0x3fffffe0)return;
         if(eye==0)manager=owner;
         if(manager!=owner)return;
         auto src=m.Read(owner+0xc+index*4+eye*8);
-        if(auto* b=backend.load();b&&enabled.load()&&src&&Physical(*src))b->CapturePause(Physical(*src),eye);
+        if(auto* b=backend.load();b&&enabled.load()&&src&&Physical(*src)) {
+            wait();
+            b->CapturePause(Physical(*src),eye);
+        }
     }
-    template<class M> void Bind(M& m,U32 descriptor,U32 data) {
+    template<class M, class Wait> void Bind(M& m,U32 descriptor,U32 data, Wait wait) {
         auto* b=backend.load();
         if(!b||!enabled.load()||!manager||!Physical(data)||descriptor<0x100000||descriptor>0x3fffffe4)return;
         // Only the 512x256 RGB/UNSIGNED_SHORT_5_6_5 upload made from this capture.
@@ -63,10 +66,14 @@ struct Hook {
                 auto value=m.Read(at&~3u);if(!value)return;
                 probes[i]=(*value>>((at&2)*8))&0xffff;
             }
+            wait();
             b->BindPause(Physical(data),eye,probes);return;
         }
     }
-    void Reset() {manager=0;if(auto* b=backend.load())b->ResetPause();}
+    template<class Wait> void Reset(Wait wait) {
+        manager=0;
+        if(auto* b=backend.load()) { wait(); b->ResetPause(); }
+    }
 };
 // Unswizzle a few pixels solely to validate the exact upload and its Y orientation.
 // Replacement is rejected if neither orientation agrees with the native raw buffer.

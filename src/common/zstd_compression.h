@@ -1,14 +1,16 @@
 // Copyright 2020-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 // Copyright 2019 yuzu Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
+#include <memory>
 #include <span>
+#include <streambuf>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +58,29 @@ namespace Common::Compression {
  * @return the decompressed data.
  */
 [[nodiscard]] std::vector<u8> DecompressDataZSTD(std::span<const u8> compressed);
+
+/**
+ * Streaming Zstandard std::streambuf for zero-copy sequential deserialization (e.g. save states).
+ * Reads compressed chunks from an IOFile or an in-memory span and decompresses large reads
+ * directly into the caller's destination buffer without allocating a full uncompressed buffer.
+ */
+class ZstdIStreamBuf final : public std::streambuf {
+public:
+    explicit ZstdIStreamBuf(std::span<const u8> compressed);
+    explicit ZstdIStreamBuf(std::function<std::size_t(u8*, std::size_t)> reader);
+    ~ZstdIStreamBuf() override;
+
+    ZstdIStreamBuf(const ZstdIStreamBuf&) = delete;
+    ZstdIStreamBuf& operator=(const ZstdIStreamBuf&) = delete;
+
+protected:
+    int_type underflow() override;
+    std::streamsize xsgetn(char* dst, std::streamsize count) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
 
 } // namespace Common::Compression
 

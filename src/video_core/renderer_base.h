@@ -1,10 +1,15 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <optional>
 #include "common/common_types.h"
+#include "common/resolution_scale.h"
+#include "video_core/heuristics/resolution_policy.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -64,14 +69,46 @@ public:
     // if second == true then it is the second screen
     virtual void NotifySurfaceChanged(bool second) {}
 
-    /// Returns the resolution scale factor relative to the native 3DS screen resolution
-    u32 GetResolutionScaleFactor();
+    /// Returns the resolution scale factor relative to the native 3DS screen resolution: the
+    /// one asked for, or a lower one while the GPU cannot keep up with it, see GovernResolution
+    Common::ResolutionScale GetResolutionScaleFactor();
+
+    /// The scale the bottom screen is rendered at: one of its own where that is asked for,
+    /// else the top screen's (GetResolutionScaleFactor). What it applies to is found by the
+    /// rasterizer cache (VideoCore::RasterizerCache, TargetUse).
+    Common::ResolutionScale GetBottomResolutionScaleFactor();
+
+    /// Returns the MSAA sample count
+    u8 GetSampleCount() const;
 
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout(bool is_portrait_mode = {});
 
     /// Ends the current frame
     void EndFrame();
+
+    /// Whether ComposeFrame and EndEmulatedFrame together can stand in for SwapBuffers, for an
+    /// emulated GPU that composes on another thread than the one the emulation runs on
+    /// The host display's refresh period, zero where it is not known
+    virtual std::chrono::nanoseconds DisplayRefreshPeriod() const {
+        return {};
+    }
+    /// How far apart in time the images presented are meant to be, in nanoseconds: one emulated
+    /// VBlank of the 3DS's, less where the emulated display refreshes more often
+    virtual void SetImagePeriod([[maybe_unused]] double nanoseconds) {}
+
+    virtual bool ComposesApart() const {
+        return false;
+    }
+
+    /// The part of SwapBuffers that is the GPU's: composes and presents the image and ends
+    /// the frame for the host's GPU. On the thread that uses the rasterizer. `vblank` is
+    /// GetCurrentFrame() as it was at the VBlank the image is of.
+    virtual void ComposeFrame(u64 vblank) {}
+
+    /// The rest of it: ends the frame for the emulation (speed limit, statistics, input). On
+    /// the emulation thread.
+    void EndEmulatedFrame();
 
     f32 GetCurrentFPS() const {
         return current_fps;
@@ -97,12 +134,62 @@ public:
         return settings;
     }
 
+    /// Something that shows on a screen changed: a buffer swap, a write into a buffer on
+    /// display, a display register.
+    void NotifyScreenChanged() {
+        screen_revision++;
+    }
+
     /// Returns true if a screenshot is being processed
     [[nodiscard]] bool IsScreenshotPending() const;
 
     /// Request a screenshot of the next frame
     void RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout);
+
+protected:
+    /// The part of EndFrame that is the GPU's, see ComposeFrame
+    void EndGpuFrame();
+
+    /// Waits until the GPU is at most one game frame behind the emulation.
+    /// Called on VBlanks where the guest application submits a frame.
+    virtual void LimitFramesAheadOfGpu() {}
+
+    /// Whether the renderer needs that wait whatever the setting says, because nothing else
+    /// keeps the emulation from getting frames ahead of the GPU
+    virtual bool AlwaysLimitsFramesAheadOfGpu() const {
+        return false;
+    }
+
+    /// The time the host's GPU worked on what was sent to it since this was last called, for
+    /// a renderer that can tell and if `wanted`. Called once per VBlank.
+    virtual std::optional<std::chrono::nanoseconds> TakeGpuTime(bool wanted) {
+        return std::nullopt;
+    }
+
+    /// Whether the image composed at this VBlank can differ from the one composed last. To be
+    /// called once per VBlank.
+    bool ShouldPresentImage();
+
+public:
+    /// Whether the model of the console's GPU time is left to make the game miss VBlanks
+    /// (VideoCore::GPU::PaceCompletion): only while the host has no room for more frames than
+    /// the game then draws. False where the host's GPU time is not measured.
+    [[nodiscard]] bool ModelledGpuCostsFrames() const noexcept {
+        return modelled_gpu_costs_frames.load(std::memory_order_relaxed);
+    }
+
+    /// Asks for the host GPU's time to be measured whatever else wants it, for the frontend to
+    /// pass on to the system (Android's performance hints), see LastVBlankGpuTime
+    void WantGpuTime(bool wanted) noexcept {
+        gpu_time_wanted.store(wanted, std::memory_order_relaxed);
+    }
+
+    /// The time the host's GPU worked on what was sent to it in the last VBlank; zero where it
+    /// is not measured. Any thread.
+    [[nodiscard]] std::chrono::nanoseconds LastVBlankGpuTime() const noexcept {
+        return std::chrono::nanoseconds{last_vblank_gpu_ns.load(std::memory_order_relaxed)};
+    }
 
 protected:
     Core::System& system;
@@ -113,6 +200,33 @@ protected:
 protected:
     f32 current_fps = 0.0f; /// Current framerate, should be set by the renderer
     u64 current_frame = 0;  /// Current frame, should be set by the renderer
+
+private:
+    /// The resolution scale factor the settings ask for
+    Common::ResolutionScale AskedResolutionScaleFactor();
+
+    void EndFrameParts(bool emulation, bool gpu);
+
+    /// Once per VBlank: follows how busy the host's GPU is and, with the dynamic resolution
+    /// setting, lowers the resolution scale while the GPU holds the emulation back and raises
+    /// it again when there is room.
+    void GovernResolution();
+
+    u64 limited_game_frames = 0; /// Guest frame count at the last LimitFramesAheadOfGpu call
+
+    std::atomic<u32> scale_reduction{0}; /// Whole factors the resolution scale is lowered by
+    // See ModelledGpuCostsFrames: the state
+    std::atomic<bool> modelled_gpu_costs_frames{false};
+    std::atomic<bool> gpu_time_wanted{false};
+    std::atomic<s64> last_vblank_gpu_ns{0};
+    /// Isolated dynamic resolution & GPU-model pacing controller (heuristics/resolution_policy.h).
+    ResolutionPolicy resolution_policy;
+
+    u32 screen_revision = 1;    /// Counts the changes NotifyScreenChanged was told about
+    u32 presented_revision = 0; /// Its value at the last VBlank
+    u32 unchanged_vblanks = 0;  /// VBlanks since the last change
+    Layout::FramebufferLayout presented_layout{};
+    Layout::FramebufferLayout presented_secondary_layout{};
 };
 
 } // namespace VideoCore

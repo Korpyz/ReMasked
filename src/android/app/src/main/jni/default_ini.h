@@ -1,6 +1,6 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -12,6 +12,8 @@ namespace DefaultINI {
 // All of these setting keys are either not currently used by Android or are too niche to bother
 // documenting (people can contribute documentation if they care), or some other explained reason
 constexpr std::array android_config_omitted_keys = {
+    Settings::Keys::fps_mod,       // Per game only, written by the Mods screen
+    Settings::Keys::external_mods, // Per game only, written by the Mods screen
     Settings::Keys::enable_gamemode,
     Settings::Keys::use_custom_storage,
     Settings::Keys::init_time_offset,
@@ -80,10 +82,61 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # List of buttons which will be triggered by the combo button. (Default [] or empty)
 )") DECLARE_KEY(combo_button_buttons) BOOST_HANA_STRING(R"(
 
+# Whether a controller's left stick and D-pad take each other's place.
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(swap_left_stick_dpad) BOOST_HANA_STRING(R"(
+
+# Configuration strings for 3ds buttons and axes. On Android, all such strings use "engine:gamepad" once bound. Default unbound.
+)") DECLARE_KEY(button_a) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_b) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_x) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_y) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_l) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_r) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_zl) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_zr) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_start) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_select) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(button_home) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(dpad_up) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(dpad_down) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(dpad_left) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(dpad_right) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(circlepad_up) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(circlepad_down) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(circlepad_left) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(circlepad_right) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(cstick_up) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(cstick_down) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(cstick_left) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(cstick_right) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_close) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_cycle_layout) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_enable) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_pause_resume) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_quickload) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_quicksave) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_swap) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_turbo_toggle) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_turbo_hold) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_combo_button) BOOST_HANA_STRING(R"(
+)") DECLARE_KEY(hotkey_swap_left_stick_dpad) BOOST_HANA_STRING(R"(
+
 [Core]
 # Whether to use the Just-In-Time (JIT) compiler for CPU emulation
 # 0: Interpreter (slow), 1 (default): JIT (fast)
 )") DECLARE_KEY(use_cpu_jit) BOOST_HANA_STRING(R"(
+
+[Core]
+# Whether to use the fast interpreter or the legacy interpreter when JIT is disabled
+# 0: Legacy, 1 (default): Fast
+)") DECLARE_KEY(use_fastinterp) BOOST_HANA_STRING(R"(
+
+[Core]
+# With the JIT on: run the game's code on the host's processor as it is, where its cores can
+# run 32-bit ARM code; the JIT takes only what cannot run that way
+# 0 (default): JIT only, 1: native where possible
+)") DECLARE_KEY(use_native_execution) BOOST_HANA_STRING(R"(
 
 # Change the Clock Frequency of the emulated 3DS CPU.
 # Underclocking can increase the performance of the game at the risk of freezing.
@@ -99,6 +152,13 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Whether to compile shaders on multiple worker threads (Vulkan only)
 # 0 (default): Off, 1: On
 )") DECLARE_KEY(async_shader_compilation) BOOST_HANA_STRING(R"(
+
+# Whether a draw whose shaders are still being compiled is drawn with a stand-in for them,
+# where it is otherwise left out until they are there (Vulkan only, with shaders compiled on
+# worker threads)
+# 0: Off, 1 (default): where the GPU can shade the stand-in coarsely for the frames it is
+# used, which then take no longer, 2: on any GPU, where those frames can take several times as long
+)") DECLARE_KEY(stand_in_shaders) BOOST_HANA_STRING(R"(
 
 # Whether to emit PICA fragment shader using SPIRV or GLSL (Vulkan only)
 # 0: GLSL, 1: SPIR-V (default)
@@ -125,10 +185,14 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0 (default): Game Controlled, 1: Nearest Neighbor, 2: Linear
 )") DECLARE_KEY(texture_sampling) BOOST_HANA_STRING(R"(
 
-# Forces VSync on the display thread. Can cause input delay, so only turn this on
-# if you have screen tearing, which is unusual on Android
-# 0 (default): Off, 1: On
+# Shows every image the emulation produces, in order and at an even pace. When off, a newer
+# image can take the place of one that is waiting to be shown, which makes motion uneven.
+# 0: Off, 1 (default): On
 )") DECLARE_KEY(use_vsync) BOOST_HANA_STRING(R"(
+
+# Limits the frames ahead of the GPU. May decrease latency, but may also decrease performance for some systems.
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(use_limit_frames_ahead_of_gpu) BOOST_HANA_STRING(R"(
 
 # Skips display of duplicated frames in 30 fps games
 # 0: Off, 1 (default): On
@@ -140,8 +204,22 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 
 # Resolution scale factor
 # 0: Auto (scales resolution to window size), 1: Native 3DS screen resolution, Otherwise a scale
-# factor for the 3DS resolution
+# factor for the 3DS resolution, in steps of 0.25 (4.5 for 1800x1080)
 )") DECLARE_KEY(resolution_factor) BOOST_HANA_STRING(R"(
+
+# Resolution scale factor of the bottom screen
+# 0 (default): The same as the top screen's (resolution_factor), 1: Native 3DS screen
+# resolution, Otherwise a scale factor for the 3DS resolution, in steps of 0.25
+)") DECLARE_KEY(bottom_resolution_factor) BOOST_HANA_STRING(R"(
+
+# Lower the resolution scale factor (to half of it at the most) while the GPU cannot keep up
+# with the game, and raise it again when it can. Vulkan only.
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(dynamic_resolution) BOOST_HANA_STRING(R"(
+
+# Antialiasing mode
+# 0 (default): None, 1: MSAAx2, 2: MSAAx4, 3: MSAAx8, 4: MSAAx16
+)") DECLARE_KEY(antialiasing) BOOST_HANA_STRING(R"(
 
 # Use Integer Scaling when the layout allows
 # 0: Off (default), 1: On
@@ -194,10 +272,40 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Loaded from shaders/anaglyph
 )") DECLARE_KEY(anaglyph_shader_name) BOOST_HANA_STRING(R"(
 
+# A RetroArch shader preset (.slangp) the screens are drawn with, as a path in the folder of
+# libretro's shader pack the app downloads; none where empty. Vulkan only.
+)") DECLARE_KEY(shader_preset) BOOST_HANA_STRING(R"(
+
 # Whether to enable linear filtering or not
 # This is required for some shaders to work correctly
 # 0: Nearest, 1 (default): Linear
 )") DECLARE_KEY(filter_mode) BOOST_HANA_STRING(R"(
+
+# How the screens are brought to the size they are shown in, where that is larger than they are drawn
+# 0 (default): Filtered as said above, 1: Snapdragon Game Super Resolution 1 (Vulkan only),
+# 2: The same with edge direction, 3: Linear filtering, sharpened, 4: Cubic filtering
+)") DECLARE_KEY(screen_upscaling) BOOST_HANA_STRING(R"(
+
+# How much that sharpens, in percent
+# 0 - 200 (default: 100)
+)") DECLARE_KEY(screen_upscaling_sharpness) BOOST_HANA_STRING(R"(
+
+# Whether the bottom screen is upscaled as well
+# 0 (default): No, 1: Yes
+)") DECLARE_KEY(screen_upscaling_bottom) BOOST_HANA_STRING(R"(
+
+# Whether a screen shown smaller than it was rendered (a resolution above the display's) gets,
+# for each pixel of the display, the average of the rendered pixels it covers (supersampling),
+# in place of one filtered sample (Vulkan only)
+# 0 (default): No, 1: Yes
+)") DECLARE_KEY(screen_supersampling) BOOST_HANA_STRING(R"(
+
+# The share of the display's resolution that is drawn, in percent. The display scales it up.
+# Without an upscaler (screen_upscaling 0) the screens are drawn no larger than the game's own
+# pixels anyway, unless filter_mode is 0, integer scaling is on or a stereo mode is shown.
+# (Vulkan only)
+# 30 - 100 (default: 100)
+)") DECLARE_KEY(output_resolution) BOOST_HANA_STRING(R"(
 
 # Delays the game render thread by the specified amount of microseconds
 # Set to 0 for no delay, only useful in dynamic-fps games to simulate GPU delay.
@@ -209,7 +317,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 
 # Disables rendering the right eye image
 # Greatly improves performance in some games, but can cause flickering in others.
-# 0 : Enable right eye rendering, 1: Disable right eye rendering
+# 0 : Enable right eye rendering, 1 (default): Disable right eye rendering
 )") DECLARE_KEY(disable_right_eye_render) BOOST_HANA_STRING(R"(
 
 # Perform presentation on separate threads
@@ -242,6 +350,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 )") DECLARE_KEY(upright_screen) BOOST_HANA_STRING(R"(
 
 # Which aspect ratio should be used by the emulated 3DS screens
+# (the bottom screen on a second display keeps its own, unless it is stretched)
 # 0: (default): Default
 # 1: 16:9
 # 2: 4:3
@@ -249,6 +358,11 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 4: 16:10
 # 5: Stretch
 )") DECLARE_KEY(aspect_ratio) BOOST_HANA_STRING(R"(
+
+# Whether the top screen is shown in 16:9, with games drawing a wider scene for it (Vulkan only).
+# The aspect ratio above, where it is not the default, is then the top screen's alone.
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(wide_top_screen) BOOST_HANA_STRING(R"(
 
 # Whether or not the performance overlay should be displayed
 # 0 (default): Hidden, 1: Shown
@@ -276,6 +390,11 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 
 # Whether or not the performance overlay should have a transparent background to aid visibility
 )") DECLARE_KEY(performance_overlay_background) BOOST_HANA_STRING(R"(
+
+# Whether or not the hitch overlay should be displayed: recent hitches, their causes and how
+# evenly frames reach the screen
+# 0 (default): Hidden, 1: Shown
+)") DECLARE_KEY(hitch_overlay_enable) BOOST_HANA_STRING(R"(
 
 [Storage]
 # Whether to compress the installed CIA contents
@@ -419,11 +538,12 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Whether or not to enable the audio-stretching post-processing effect
 # This effect adjusts audio speed to match emulation speed and helps prevent audio stutter,
 # at the cost of increasing audio latency.
-# 0: No, 1 (default): Yes
+# 0 (default): No, 1: Yes
 )") DECLARE_KEY(enable_audio_stretching) BOOST_HANA_STRING(R"(
 
-# Scales audio playback speed to account for drops in emulation framerate
-# 0 (default): No, 1: Yes
+# Keeps audio at full speed when the emulation framerate drops, instead of slowing it down
+# with the game. Sound can then run ahead of the picture.
+# 0: No, 1 (default): Yes
 )") DECLARE_KEY(enable_realtime_audio) BOOST_HANA_STRING(R"(
 
 # Simulates whether headphones are plugged in to the emulated 3DS system
@@ -508,6 +628,18 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0: Disabled, 1 (default): Enabled
 )") DECLARE_KEY(apply_region_free_patch) BOOST_HANA_STRING(R"(
 
+# How the system's battery state is determined
+# 0: System (default), 1: Fixed (based on below settings)
+)") DECLARE_KEY(battery_state_source) BOOST_HANA_STRING(R"(
+
+# The charge level of the virtual 3DS Battery
+# 0: Critical (default), 1: 25%, 2: 50%, 3: 75%, 4: 100%
+)") DECLARE_KEY(battery_level) BOOST_HANA_STRING(R"(
+
+# The charging status of the virtual 3DS battery
+# 0: Not Charging, 1 (default): Charging
+)") DECLARE_KEY(battery_charging) BOOST_HANA_STRING(R"(
+
 [Camera]
 # Which camera engine to use for the right outer camera
 # blank: a dummy camera that always returns black image
@@ -585,6 +717,11 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Only needed for debugging, makes performance worse if enabled
 # 0: Off (default), 1: On
 )") DECLARE_KEY(deterministic_async_operations) BOOST_HANA_STRING(R"(
+
+# Reads of a game's data take as long as they do from a game card, not from the SD card
+# Loading takes several times longer. Some games' loading depends on it (Ridge Racer 3D).
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(game_card_read_timing) BOOST_HANA_STRING(R"(
 
 # To LLE a service module add "LLE\<module name>=true"
 

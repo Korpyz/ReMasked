@@ -1,10 +1,30 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
+#include <cstring>
+#include "common/settings.h"
+#include "common/trace_markers.h"
+#include "video_core/pica_types.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Pica::Shader {
+
+std::optional<ViewportDepthRange> GetViewportDepthRange(const Pica::RasterizerRegs& regs) {
+    if (regs.depthmap_enable != Pica::RasterizerRegs::DepthBuffering::ZBuffering) {
+        return std::nullopt;
+    }
+    const float scale = f24::FromRaw(regs.viewport_depth_range).ToFloat32();
+    const float offset = f24::FromRaw(regs.viewport_depth_near_plane).ToFloat32();
+    // The rasterized depth is -z/w in [0, 1], so depth = offset - scale * rasterized_depth.
+    const float min_depth = offset;
+    const float max_depth = offset - scale;
+    const auto representable = [](float bound) { return bound >= 0.f && bound <= 1.f; };
+    if (!representable(min_depth) || !representable(max_depth)) {
+        return std::nullopt;
+    }
+    return ViewportDepthRange{min_depth, max_depth};
+}
 
 FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs) {
     const auto& output_merger = regs.framebuffer.output_merger;
@@ -37,10 +57,22 @@ void FramebufferConfig::ApplyProfile(const Profile& profile) {
         logic_op.Assign(requested_logic_op);
     }
 
+    if (!alphablend_enable) {
+        return;
+    }
+
     // Check if we don't need blend min/max emulation.
-    if ((profile.has_blend_minmax_factor || profile.is_vulkan) && alphablend_enable) {
+    if (profile.has_blend_minmax_factor) {
         requested_rgb_blend.SetMinMaxEmulationDisabled();
         requested_alpha_blend.SetMinMaxEmulationDisabled();
+    } else if (profile.is_vulkan) {
+        // VK_BLEND_OP_MIN/MAX ignore the blend factors, unlike the PICA hardware.
+        if (requested_rgb_blend.UsesNoOpFactors()) {
+            requested_rgb_blend.SetMinMaxEmulationDisabled();
+        }
+        if (requested_alpha_blend.UsesNoOpFactors()) {
+            requested_alpha_blend.SetMinMaxEmulationDisabled();
+        }
     }
 }
 
@@ -54,13 +86,29 @@ TextureConfig::TextureConfig(const Pica::TexturingRegs& regs) {
     shadow_texture_orthographic.Assign(regs.shadow.orthographic != 0);
 
     const auto pica_textures = regs.GetTextures();
+    u32 one_level = 0;
     for (u32 tex_index = 0; tex_index < 3; tex_index++) {
         requested_wrap[tex_index].s = pica_textures[tex_index].config.wrap_s;
         requested_wrap[tex_index].t = pica_textures[tex_index].config.wrap_t;
 
         texture_border_color[tex_index].enable_s.Assign(false);
         texture_border_color[tex_index].enable_t.Assign(false);
+
+        // A texture without smaller levels is sampled at its only one whatever the level of
+        // detail comes to, so that need not be worked out: most of what games sample is like
+        // that, everything they render into first of all. A unit that is off gets a texture
+        // of one level, and only plain 2D textures are sampled with a level of detail.
+        const auto& texture = pica_textures[tex_index];
+        const bool plain_2d =
+            tex_index != 0 || regs.texture0.type == Pica::TexturingRegs::TextureConfig::Texture2D;
+        if (!texture.enabled || !plain_2d || texture.config.lod.max_level == 0) {
+            one_level |= 1u << tex_index;
+        }
     }
+    // A resolution factor of 0 follows the window, which is above the console's as a rule
+    const bool gpu_picks_level = Settings::values.resolution_factor.GetValue() != 1.f;
+    single_level.Assign(one_level);
+    hardware_lod.Assign(gpu_picks_level);
 
     const auto& stages = regs.GetTevStages();
     for (std::size_t i = 0; i < tev_stages.size(); i++) {
@@ -127,6 +175,13 @@ LightConfig::LightConfig(const Pica::LightingRegs& regs) {
         lights[light_index].dist_atten_enable.Assign(!regs.IsDistAttenDisabled(num));
         lights[light_index].spot_atten_enable.Assign(!regs.IsSpotAttenDisabled(num));
         lights[light_index].shadow_enable.Assign(!regs.IsShadowDisabled(num));
+        const auto is_black = [](const Pica::LightingRegs::LightColor& color) {
+            return color.r == 0 && color.g == 0 && color.b == 0;
+        };
+        lights[light_index].specular_0_zero.Assign(is_black(light.specular_0));
+        lights[light_index].specular_1_zero.Assign(is_black(light.specular_1));
+        lights[light_index].diffuse_zero.Assign(is_black(light.diffuse));
+        lights[light_index].ambient_zero.Assign(is_black(light.ambient));
     }
 
     lut_d0.enable.Assign(regs.config1.disable_lut_d0 == 0);
@@ -178,6 +233,95 @@ LightConfig::LightConfig(const Pica::LightingRegs& regs) {
     }
 }
 
+void LightConfig::FoldFlatTables(u32 zero, u32 one) {
+    if (!enable || (zero | one) == 0) {
+        return;
+    }
+    using Sampler = Pica::LightingRegs::LightingSampler;
+    using Regs = Pica::LightingRegs;
+    const auto supported = [&](Sampler sampler) {
+        return Regs::IsLightingSamplerSupported(config, sampler);
+    };
+    const auto bit = [](u32 mask, u32 table) { return ((mask >> table) & 1) != 0; };
+
+    // The tables the lights share: a flat one is a constant, what it is looked up by goes
+    const auto fold = [&](LutConfig& lut, Sampler sampler) {
+        const u32 table = static_cast<u32>(sampler);
+        if (!lut.enable || !supported(sampler)) {
+            return;
+        }
+        if (bit(zero, table)) {
+            lut.flat.Assign(LutConfig::FlatZero);
+        } else if (bit(one, table)) {
+            lut.flat.Assign(LutConfig::FlatOne);
+        } else {
+            return;
+        }
+        lut.abs_input.Assign(0);
+        lut.type.Assign(Pica::LightingRegs::LightingLutInput::NH);
+    };
+    fold(lut_d0, Sampler::Distribution0);
+    fold(lut_d1, Sampler::Distribution1);
+    fold(lut_fr, Sampler::Fresnel);
+    fold(lut_rr, Sampler::ReflectRed);
+    fold(lut_rg, Sampler::ReflectGreen);
+    fold(lut_rb, Sampler::ReflectBlue);
+
+    // The first specular term is D0 times a colour, the second D1 times the reflection, whose
+    // green and blue are the red one's where they are not looked up
+    const bool d0_zero = lut_d0.flat == LutConfig::FlatZero;
+    const bool rr_zero = lut_rr.flat == LutConfig::FlatZero;
+    const bool rg_zero = lut_rg.enable && supported(Sampler::ReflectGreen)
+                             ? lut_rg.flat == LutConfig::FlatZero
+                             : rr_zero;
+    const bool rb_zero = lut_rb.enable && supported(Sampler::ReflectBlue)
+                             ? lut_rb.flat == LutConfig::FlatZero
+                             : rr_zero;
+    const bool spec1_zero = lut_d1.flat == LutConfig::FlatZero || (rr_zero && rg_zero && rb_zero);
+
+    // Both attenuations scale every term of their light
+    const auto zero_light = [](Light& light) {
+        light.specular_0_zero.Assign(1);
+        light.specular_1_zero.Assign(1);
+        light.diffuse_zero.Assign(1);
+        light.ambient_zero.Assign(1);
+        light.dist_atten_enable.Assign(0);
+        light.spot_atten_enable.Assign(0);
+        light.spot_one.Assign(0);
+    };
+    for (u32 light_index = 0; light_index < src_num; ++light_index) {
+        Light& light = lights[light_index];
+        const u32 num = light.num;
+        if (d0_zero) {
+            light.specular_0_zero.Assign(1);
+        }
+        if (spec1_zero) {
+            light.specular_1_zero.Assign(1);
+        }
+        if (light.dist_atten_enable) {
+            const u32 table = static_cast<u32>(Regs::DistanceAttenuationSampler(num));
+            if (bit(zero, table)) {
+                zero_light(light);
+            } else if (bit(one, table)) {
+                // The attenuation is the table's value itself
+                light.dist_atten_enable.Assign(0);
+            }
+        }
+        if (light.spot_atten_enable && supported(Sampler::SpotlightAttenuation)) {
+            const u32 table = static_cast<u32>(Regs::SpotlightAttenuationSampler(num));
+            if (bit(zero, table)) {
+                zero_light(light);
+            } else if (bit(one, table)) {
+                if (lut_sp.GetScale() == 1.f) {
+                    light.spot_atten_enable.Assign(0);
+                } else {
+                    light.spot_one.Assign(1);
+                }
+            }
+        }
+    }
+}
+
 ProcTexConfig::ProcTexConfig(const Pica::TexturingRegs& regs) {
     if (!regs.main_config.texture3_enable) {
         return;
@@ -205,6 +349,21 @@ ProcTexConfig::ProcTexConfig(const Pica::TexturingRegs& regs) {
 
 FSConfig::FSConfig(const Pica::RegsInternal& regs)
     : framebuffer{regs}, texture{regs.texturing}, lighting{regs.lighting}, proctex{regs.texturing} {
+}
+
+void FSConfig::KeepDepthOnly() {
+    const auto scissor = framebuffer.scissor_test_mode.Value();
+    const auto depthmap = framebuffer.depthmap_enable.Value();
+    const u32 from_viewport = framebuffer.depth_from_viewport.Value();
+    // The configuration is hashed and compared as bytes
+    std::memset(static_cast<void*>(this), 0, sizeof(*this));
+    framebuffer.scissor_test_mode.Assign(scissor);
+    framebuffer.depthmap_enable.Assign(depthmap);
+    framebuffer.depth_from_viewport.Assign(from_viewport);
+    framebuffer.alpha_test_func.Assign(Pica::FramebufferRegs::CompareFunc::Always);
+    framebuffer.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+    framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+    framebuffer.color_unused.Assign(1);
 }
 
 } // namespace Pica::Shader

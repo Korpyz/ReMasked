@@ -3,11 +3,13 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <cmath>
 #include <random>
 #include <tuple>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "common/trace_markers.h"
 #include "core/core_timing.h"
 
 namespace Core {
@@ -22,9 +24,20 @@ bool Timing::Event::operator<(const Timing::Event& right) const {
 }
 
 Timing::Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+    Reset(num_cores, cpu_clock_percentage, override_base_ticks);
+}
+
+void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
     // Generate non-zero base tick count to simulate time the system ran before launching the game.
     // This accounts for games that rely on the system tick to seed randomness.
     const auto base_ticks = override_base_ticks >= 0 ? override_base_ticks : GenerateBaseTicks();
+
+    event_types.clear();
+    event_queue_locked = false;
+    processor_clock_multiplier = 1;
+    processor_clock_granted = 1.0;
+    processor_clock_logged = 1.0;
+    clock_governor.Reset();
 
     timers.resize(num_cores);
     for (std::size_t i = 0; i < num_cores; ++i) {
@@ -44,8 +57,52 @@ s64 Timing::GenerateBaseTicks() {
 }
 
 void Timing::UpdateClockSpeed(u32 cpu_clock_percentage) {
+    clock_percentage = cpu_clock_percentage;
     for (auto& timer : timers) {
-        timer->cpu_clock_scale = 100.0 / cpu_clock_percentage;
+        timer->cpu_clock_scale = 100.0 / (clock_percentage * processor_clock_granted);
+    }
+}
+
+void Timing::SetProcessorClockMultiplier(u32 multiplier) {
+    processor_clock_multiplier = std::max<u32>(multiplier, 1);
+    processor_clock_granted = processor_clock_multiplier;
+    processor_clock_logged = processor_clock_granted;
+    clock_governor.Reset();
+    UpdateClockSpeed(clock_percentage);
+}
+
+void Timing::GovernProcessorClock(std::chrono::microseconds emulated,
+                                  std::chrono::microseconds host_work,
+                                  std::chrono::microseconds host_cpu, double speed_limit) {
+    const double asked = processor_clock_multiplier;
+    double granted = processor_clock_granted;
+    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::FixedProcessorClock)
+        [[unlikely]] {
+        granted = asked;
+        clock_governor.Reset();
+    } else {
+        const bool console_floor =
+            (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ConsoleClockFloor) != 0;
+        granted = clock_governor.StepVBlank(
+            granted, asked, emulated.count(), host_work.count(), host_cpu.count(), speed_limit,
+            console_floor, timers.size(), [this](std::size_t core, u64& ticks, u64& idle_ticks) {
+                ticks = timers[core]->GetTicks();
+                idle_ticks = timers[core]->GetIdleTicks();
+            });
+    }
+    if (granted == processor_clock_granted) {
+        return;
+    }
+    processor_clock_granted = granted;
+    UpdateClockSpeed(clock_percentage);
+    // Said when it has moved by a good part, and when it is back to all that was asked for
+    if (std::abs(granted - processor_clock_logged) >=
+            std::min(0.25, 0.15 * processor_clock_logged) ||
+        (granted == asked && processor_clock_logged != asked)) {
+        processor_clock_logged = granted;
+        LOG_INFO(Core_Timing,
+                 "Processor clock: {:.0f} MHz of the {:.0f} MHz asked for is what the host manages",
+                 268.0 * granted, 268.0 * asked);
     }
 }
 
@@ -176,7 +233,17 @@ u64 Timing::Timer::GetTicks() const {
 }
 
 void Timing::Timer::AddTicks(u64 ticks) {
-    downcount -= static_cast<u64>(ticks * cpu_clock_scale);
+    if (cpu_clock_scale == 1.0) {
+        downcount -= ticks;
+        return;
+    }
+    // What is left of a tick counts with the next ones. Dropped, a loop of a few instructions
+    // would take no time at all at a fast clock, and one that waits for an event would never
+    // see it come.
+    const double scaled = static_cast<double>(ticks) * cpu_clock_scale + tick_remainder;
+    const u64 whole = static_cast<u64>(scaled);
+    tick_remainder = scaled - static_cast<double>(whole);
+    downcount -= whole;
 }
 
 u64 Timing::Timer::GetIdleTicks() const {
@@ -206,6 +273,14 @@ s64 Timing::Timer::GetMaxSliceLength() const {
         return next_event->time - executed_ticks;
     }
     return MAX_SLICE_LENGTH;
+}
+
+const std::string* Timing::Timer::GetNextEventName() const {
+    return event_queue.empty() ? nullptr : event_queue.front().type->name;
+}
+
+s64 Timing::Timer::GetNextEventTime() const {
+    return event_queue.empty() ? -1 : event_queue.front().time;
 }
 
 void Timing::Timer::Advance() {
@@ -252,6 +327,23 @@ void Timing::Timer::Idle() {
 
 s64 Timing::Timer::GetDowncount() const {
     return downcount;
+}
+
+u64 Timing::Timer::GetInstructionTicksLeft() const {
+    if (downcount <= 0) {
+        return 0;
+    }
+    if (cpu_clock_scale == 1.0) {
+        return static_cast<u64>(downcount);
+    }
+    // The fewest that AddTicks takes all of the downcount for (the loop: for the rounding)
+    const double left = static_cast<double>(downcount) - tick_remainder;
+    u64 ticks = static_cast<u64>(std::ceil(left / cpu_clock_scale));
+    while (static_cast<double>(ticks) * cpu_clock_scale + tick_remainder <
+           static_cast<double>(downcount)) {
+        ticks++;
+    }
+    return ticks;
 }
 
 } // namespace Core

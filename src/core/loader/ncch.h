@@ -52,6 +52,10 @@ public:
 
     bool IsN3DSExclusive() override;
 
+    bool SupportsSaveStates() override {
+        return !double_refresh;
+    }
+
     ResultStatus IsExecutable(bool& out_executable) override;
 
     ResultStatus ReadCode(std::vector<u8>& buffer) override;
@@ -100,6 +104,7 @@ private:
     /// Detects whether the NCCH contains GBA Virtual Console.
     bool IsGbaVirtualConsole(std::span<const u8> code);
 
+    bool double_refresh = false;
     FileSys::NCCHContainer base_ncch;
     FileSys::NCCHContainer update_ncch;
     FileSys::NCCHContainer* overlay_ncch;

@@ -233,7 +233,7 @@ static void AtlasFixture(vk::Device device,vk::Queue queue,vk::CommandBuffer com
     Pica::RegsInternal regs{};
     Pica::Shader::Profile profile{}; profile.is_vulkan=true;
     const auto generated=GLSL::GenerateFragmentShader(Pica::Shader::FSConfig{regs},{},profile);
-    Require(!Vulkan::CompileGLSL(MM3D::Atlas::Shader(generated),vk::ShaderStageFlagBits::eFragment).empty(),
+    Require(!Vulkan::CompileGLSL(MM3D::Atlas::Shader(generated, sizeof(FSUniformData)),vk::ShaderStageFlagBits::eFragment).empty(),
         "real PICA shader accepts atlas extension");
     const auto vs=Vulkan::CompileGLSL(R"(#version 450
 layout(location=0) out vec2 texcoord0;
@@ -246,7 +246,7 @@ layout(location=0) in vec2 texcoord0;
 layout(location=0) out vec4 color;
 layout(binding=2,std140) uniform fs_data { vec4 padding[82]; vec4 blend_color; };
 void main() { color=vec4(1,0,0,1); }
-)"),vk::ShaderStageFlagBits::eFragment);
+)", sizeof(FSUniformData)),vk::ShaderStageFlagBits::eFragment);
     Require(!vs.empty() && !fs.empty(),"compile atlas fixture");
     auto vert=device.createShaderModuleUnique({.codeSize=vs.size()*4,.pCode=vs.data()});
     auto frag=device.createShaderModuleUnique({.codeSize=fs.size()*4,.pCode=fs.data()});

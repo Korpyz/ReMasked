@@ -1,17 +1,26 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
 #include "common/memory_ref.h"
 #include "common/swap.h"
+
+namespace Common {
+class AddressSpaceView;
+class SharedBacking;
+} // namespace Common
 
 namespace Kernel {
 class Process;
@@ -53,12 +62,30 @@ enum class PageType : u8 {
 };
 
 /**
+ * Another process's copy of a page table's host view (PageTable::Pointers::HostView): told the
+ * same changes, in the same runs of pages. Offsets are emulated addresses; memory is a stretch of
+ * the emulated system's shared memory, by its offset there.
+ */
+class PageViewMirror {
+public:
+    virtual ~PageViewMirror() = default;
+    virtual void Map(std::size_t offset, std::size_t backing_offset, std::size_t length,
+                     bool writable) = 0;
+    virtual void Unmap(std::size_t offset, std::size_t length) = 0;
+    /// Everything is unmapped
+    virtual void Reset() = 0;
+};
+
+/**
  * A (reasonably) fast way of allowing switchable and remappable process address spaces. It loosely
  * mimics the way a real CPU page table works, but instead is optimized for minimal decoding and
  * fetching requirements when accessing. In the usual case of an access to regular memory, it only
  * requires an indexed fetch and a check for NULL.
  */
 struct PageTable {
+    PageTable();
+    ~PageTable();
+
     /**
      * Array of memory pointers backing each page. An entry can only be non-null if the
      * corresponding entry in the `attributes` array is of type `Memory`.
@@ -67,6 +94,8 @@ struct PageTable {
     // The reason for this rigmarole is to keep the 'raw' and 'refs' arrays in sync.
     // We need 'raw' for dynarmic and 'refs' for serialization
     struct Pointers {
+        Pointers();
+        ~Pointers();
 
         struct Entry {
             Entry(Pointers& pointers_, VAddr idx_) : pointers(pointers_), idx(idx_) {}
@@ -74,6 +103,9 @@ struct PageTable {
             Entry& operator=(MemoryRef value) {
                 pointers.raw[idx] = value.GetPtr();
                 pointers.refs[idx] = std::move(value);
+                if (pointers.host_view) [[unlikely]] {
+                    pointers.NoteChange(idx);
+                }
                 return *this;
             }
 
@@ -94,9 +126,66 @@ struct PageTable {
             return refs[idx];
         }
 
+        /**
+         * With host MMU access in use: the start of this address space laid out once more in
+         * the host's own (4 GiB, see Common::AddressSpaceView), where each page that has a
+         * pointer here to the emulated system's memory is found at its emulated address and
+         * an access to any other faults. Kept in step with the entries as they are set.
+         * Null otherwise.
+         */
+        [[nodiscard]] u8* HostView() const;
+
+        /// How many bytes before the 4 GiB at HostView, and after them, are empty as well
+        [[nodiscard]] std::size_t HostViewGuard() const;
+
+        /// For each page what an access in the view may do, see AddressSpaceView::Access
+        [[nodiscard]] const u8* HostViewAccess() const;
+
+        /// Between the two, changes to the entries are gathered and brought to the host's
+        /// view at the end, a run of pages at a time. They nest.
+        void BeginChanges();
+        void EndChanges();
+
+        /// A page without a pointer is empty in the host's view. Given the memory it stands
+        /// for here, it shows there all the same, readable only: recompiled code reads it
+        /// where it is, and a write faults and goes the long way. For pages whose writes have
+        /// to be announced while their reads need not, see
+        /// MemorySystem::RasterizerMarkRegionWatched. Null takes it back. Does nothing
+        /// without a view.
+        void SetReadOnly(std::size_t idx, u8* memory);
+        /// Whether the page without a pointer shows its memory readable in the host's view
+        bool IsShownReadOnly(std::size_t idx) const {
+            return read_only.find(static_cast<u32>(idx)) != read_only.end();
+        }
+
+        /// From now on every change to the host's view is made in `mirror` as well, which is
+        /// first made the same as the view. Null stops that. Under the lock that guards marks
+        /// (MemorySystem::MirrorPageTable).
+        void SetMirror(PageViewMirror* mirror);
+
+        [[nodiscard]] PageViewMirror* Mirror() const {
+            return mirror;
+        }
+
     private:
+        void NoteChange(std::size_t idx);
+        void ApplyToView(std::size_t first, std::size_t count, bool skip_unmap = false);
+        /// The view's content for these pages, in runs: map(offset, backing_offset, length,
+        /// writable) and unmap(offset, length)
+        template <typename MapFn, typename UnmapFn>
+        void WalkRuns(std::size_t first, std::size_t count, MapFn&& map, UnmapFn&& unmap) const;
+
+        PageViewMirror* mirror = nullptr;
+
         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
+        std::unique_ptr<Common::AddressSpaceView> host_view;
+        std::size_t host_view_guard = 0;
+        const Common::SharedBacking* host_view_backing = nullptr;
+        u32 changes_depth = 0;
+        std::vector<u32> changed;
+        /// The pages given to SetReadOnly, with their memory
+        std::unordered_map<u32, u8*> read_only;
         friend struct PageTable;
     };
 
@@ -138,6 +227,12 @@ private:
         ar & watchpoint_pages_map;
         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
             pointers.raw[i] = pointers.refs[i].GetPtr();
+        }
+        if (Archive::is_loading::value) {
+            pointers.read_only.clear();
+            // Fresh PageTable's AddressSpaceView is already PROT_NONE across the entire 4 GiB
+            // range, so only map populated runs instead of unmapping empty gaps.
+            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES, true);
         }
     }
     friend class boost::serialization::access;
@@ -264,6 +359,10 @@ enum class FlushMode {
     FlushAndInvalidate,
 };
 
+/// What the decoder of GPU commands read a stretch of memory as, see
+/// MemorySystem::NoteGpuReference
+enum class GpuReference : u8 { Other, VertexData, IndexData, Texture, CalledList };
+
 class MemorySystem {
 public:
     explicit MemorySystem(Core::System& system);
@@ -282,8 +381,69 @@ public:
     void UnmapRegion(PageTable& page_table, VAddr base, u32 size);
 
     /// Currently active page table
-    void SetCurrentPageTable(std::shared_ptr<PageTable> page_table);
+    void SetCurrentPageTable(const std::shared_ptr<PageTable>& page_table);
+
+    /// Whether the emulated memory is set up for host MMU access, see
+    /// PageTable::Pointers::HostView
+    [[nodiscard]] bool UsesHostMmu() const;
+
+    /// The emulated system's memories (FCRAM, VRAM, the New 3DS's extra RAM, the DSP's) as
+    /// the one piece of host memory they are parts of, if they are kept that way: it starts
+    /// and ends on a page of the host. Every pointer to emulated memory then points into it,
+    /// which lets a host GPU that can take memory by its address use the emulated memory
+    /// where it is. Empty otherwise.
+    [[nodiscard]] std::span<u8> GetHostPool() const;
+
+    /// The descriptor the host pool is made from, for another process to map it (native code
+    /// execution), or -1. Closed by CloseHostPoolDescriptor, which has to come before a host GPU
+    /// is handed the pool (see Common::SharedBacking).
+    [[nodiscard]] int GetHostPoolDescriptor() const;
+    void CloseHostPoolDescriptor();
+
+    /// Where in the host pool two pages are kept for a copy of the kernel's configuration page
+    /// and shared page (in that order), which are not emulated memory: native code execution
+    /// keeps them up to date and shows them at their addresses. None without a pool.
+    [[nodiscard]] std::optional<std::size_t> GetKernelPagesCopy() const;
+
+    /// For native code execution's runner, which makes the accesses to pages the rasterizer
+    /// keeps itself where they are nobody's business: a table in the host pool with two words
+    /// for each page of main memory and then of video memory, a bit for each of its 64-byte
+    /// cells (the lowest for the first), set in the first word where a write has to be handed
+    /// to the emulator and in the second where a read has to; where the two memories are in
+    /// the pool; and where they show in an emulated address space (main memory twice, from its
+    /// start, the second time all of it). And a second table for the cells that are somebody's
+    /// business only in part: `edge_slots` slots of five words (the cell's number plus one, by
+    /// which it is found within `edge_probes` slots from its hash on; two words of the
+    /// emulator's own; the bytes of the cell, a bit each, a write has to be handed over for,
+    /// and those a read has to). None without a pool.
+    struct WriteGuard {
+        std::size_t offset;
+        std::size_t pages;
+        std::size_t fcram_offset;
+        std::size_t fcram_size;
+        std::size_t vram_offset;
+        std::size_t vram_size;
+        u32 linear_address;
+        u32 linear_size;
+        u32 new_linear_address;
+        u32 new_linear_size;
+        u32 vram_address;
+        std::size_t edge_offset;
+        std::size_t edge_slots;
+        std::size_t edge_probes;
+    };
+    [[nodiscard]] std::optional<WriteGuard> GetWriteGuard() const;
+    /// For a profiling build's reports: what the page at an address of main or video memory is
+    /// to the rasterizer by its marks (the bits: see Impl::DescribePage in memory.cpp)
+    u32 DescribePageForDebug(VAddr vaddr);
+
+    /// Has every change to the page table's host view made in `mirror` too (null stops it), see
+    /// PageTable::Pointers::SetMirror
+    void MirrorPageTable(PageTable& page_table, PageViewMirror* mirror);
+
     std::shared_ptr<PageTable> GetCurrentPageTable() const;
+    /// Whether this is the page table in use, asked without a copy of the shared pointer
+    bool IsCurrentPageTable(const std::shared_ptr<PageTable>& page_table) const;
 
     /**
      * Gets a pointer to the given address.
@@ -660,11 +820,204 @@ public:
      */
     void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
 
+    /**
+     * Has what the emulation writes to the pages of the stretch announced like writes to cached
+     * pages are (the rasterizer's InvalidateRegion), or no longer, without a surface being
+     * cached there: for what else the rasterizer keeps in step with the emulated memory, vertex
+     * data it lets the host GPU read in place. Reads of such a page need no announcing, and where
+     * the recompiled code reaches memory through a view of the address space
+     * (PageTable::Pointers::HostView) it reads the page directly; without views every access
+     * goes the long way, as for a cached page. A page that is cached as well is a cached page.
+     */
+    void RasterizerMarkRegionWatched(PAddr start, u32 size, bool watched);
+
+    /**
+     * Says of cached pages that the rasterizer holds nothing newer than the emulated memory there,
+     * or takes that back: what is read from such a page then needs no announcing (FlushRegion), and
+     * recompiled code that reaches memory through a view reads it directly. Writes are announced as
+     * before. Ends by itself when the page stops being cached.
+     */
+    void RasterizerMarkRegionReadable(PAddr start, u32 size, bool readable);
+
+    /**
+     * Says which bytes of the emulated memory a cached surface covers, or covers no longer, kept in
+     * cells of 64 bytes. A page is marked as cached as a whole, but most of what a game writes on
+     * such a page only shares it with a texture (measured: all of 4,100 writes a frame in one
+     * game): a write is announced to the rasterizer only if it touches a covered cell, or the page
+     * is watched. Taking back clears every cell the stretch touches; the caller then sets again
+     * what other surfaces still cover of them.
+     */
+    void RasterizerSetSurfaceCells(PAddr start, u32 size, bool covered);
+    /// The rasterizer looked at the page for a read by the game and cannot let it be read
+    /// freely: a surface on it holds something newer than memory. Reads of the page that
+    /// touch nothing a surface covers are not announced from here on (until the page is
+    /// marked readable, or the cells are cleared). Emulation thread.
+    void RasterizerNotePageHoldsNewer(PAddr start);
+
+    /// No surface covers anything any more
+    void RasterizerClearSurfaceCells();
+
+    /**
+     * For an emulated GPU whose commands are decoded behind the game's back (it is told "done"
+     * at hand-over): the pages the decoder reads what a command points at from (vertex and
+     * index data, textures, command lists called from others) and the pages it writes (render
+     * targets, the ends of transfers and fills). TrackGpuReferences switches the noting on;
+     * NoteGpuReference and NoteGpuWritten are the decoder saying it read or wrote a stretch
+     * (its thread only). ArmGpuReferences, at every hand-over on the emulation thread, arms
+     * every page noted so far: the next write to a page the decoder reads, and the next read
+     * or write of a page it writes, waits for the decoder like any access to memory the
+     * rasterizer keeps, and the page is free again until the next hand-over (Disarm).
+     */
+    void TrackGpuReferences(bool track);
+    void NoteGpuReference(PAddr addr, u32 size, GpuReference kind = GpuReference::Other);
+    void NoteGpuWritten(PAddr addr, u32 size);
+    /// Decoder thread: a sum of how often the emulated GPU wrote the pages of a stretch (what
+    /// NoteGpuWritten was told), which changes whenever it writes any of them
+    u32 GpuWriteCount(PAddr addr, u32 size) const;
+    /// The rasterizer was told that the game wrote a stretch a surface covers (the decoder is
+    /// idle then). Counted on its own: a texture's key hashes what memory holds, and a game that
+    /// writes a texture again as it was has not changed it (Monster Hunter 4's panel).
+    void NoteCpuWritten(PAddr addr, u32 size);
+    /// Decoder thread: how often the game wrote the pages of a stretch where a surface covers
+    /// it (what NoteCpuWritten was told), likewise
+    u32 CpuWriteCount(PAddr addr, u32 size) const;
+    /// Decoder thread: whether what it is on is a transfer or copy, and not a command list.
+    /// What is noted as read is armed again only for commands of that kind.
+    void SetGpuReader(bool transfer);
+    /// At a hand-over. `for_list`, `for_transfer`: what is being handed over (a fill reads
+    /// nothing). `queued_before` is the number of the last command handed over before this
+    /// one and `done` that of the last the decoder has finished. `source_addr`, `source_size`:
+    /// what a transfer or copy reads, which the command itself names: held from this hand-over
+    /// on like a page the decoder has read from before (the first time is the one that
+    /// matters: a game that puts data into video memory by a copy reuses the source as soon as
+    /// it is told the copy is done). Returns in `pages` and `bytes` the copies of the volatile
+    /// pages the command may read (4 KiB each, in the order of `pages`): pages the game keeps
+    /// writing are not armed but copied. `pages` comes empty; `bytes` comes with whatever it
+    /// held before and is only made longer, never shorter (a buffer passed from command to
+    /// command: see VideoCore::GPU::Impl::SpareBuffers).
+    /// `written`: what a fill, a transfer or a copy writes, named by the command as well: shut
+    /// from this hand-over on like pages the decoder has written before. (A game that clears
+    /// video memory and then puts data there itself finds the data cleared if the clearing is
+    /// carried out afterwards.)
+    /// `narrow`: the list's draws were followed (BeginWantedCopies, WantCopyOf) and a volatile
+    /// page of vertex or index data that none of them reads gets no copy.
+    void ArmGpuReferences(bool for_list, bool for_transfer, u64 queued_before, u64 done,
+                          PAddr source_addr, u32 source_size,
+                          std::span<const std::pair<PAddr, u32>> written, bool narrow,
+                          std::vector<u32>& pages, std::vector<u8>& bytes);
+    /// A game that builds its vertex data anew every frame has hundreds of volatile pages, and
+    /// a command list reads a few of them: a copy of each for every list was megabytes a
+    /// VBlank (Kid Icarus: Uprising: 206 pages for each of five lists, of which a list read
+    /// about ten). Whoever hands a list over can tell from its draws what vertex and index
+    /// data it reads, and then only those pages are copied. Emulation thread, before the list
+    /// is followed: takes the marks of the list before back and says whether any volatile
+    /// page holds such data at all (false: nothing to tell, every page is copied).
+    bool BeginWantedCopies();
+    /// Whether a volatile page lies in the stretch; marks those that do as read by the list
+    /// about to be handed over. (A page the decoder then reads without a copy all the same is
+    /// copied for every list for a while: see GpuRead.)
+    bool HasVolatileIn(PAddr addr, u32 size) const;
+    void WantCopyOf(PAddr addr, u32 size);
+    /// How many draws the list just followed had. Following costs something for every draw
+    /// and saves something for every page left uncopied: where it saves less than it costs
+    /// over a number of lists (a game of a thousand draws a frame with a few dozen such
+    /// pages), BeginWantedCopies says no for half a minute, and then it is tried again.
+    void NoteDrawsFollowed(u32 draws);
+    /// Volatile pages left uncopied because no draw of their list read them, and reads by
+    /// the decoder of such a page without a copy, since this was last asked
+    std::pair<u64, u64> TakeNarrowFigures();
+    /// Pages the decoder read for the first time since this was last asked, by GpuReference.
+    /// What pending commands read is held for them from the decoder's first read of a page on
+    /// (a transfer's source and a called list from the hand-over itself): the first read is
+    /// of whatever the game has there by then. Where a scene is new that is every page of
+    /// it; in steady play it is none, and a count that stays above zero there is a place
+    /// where a game can show torn data.
+    std::array<u32, 5> TakeFirstReadFigures();
+    /// A write went to a page the decoder reads from while the decoder has work: the page is
+    /// to be copied at hand-overs from now on, and stays armed until what is queued is done
+    void WantVolatile(PAddr addr, u32 size);
+    /// Decoder thread: the copies that came with the command it is on, and none again
+    void UseGpuSnapshot(const std::vector<u32>& pages, const u8* bytes);
+    void DropGpuSnapshot();
+    /// Where the decoder reads `size` bytes of the emulated memory from: the copy that came
+    /// with the command, for a volatile page, or the memory itself. Valid until
+    /// DropGpuSnapshot.
+    const u8* GpuRead(PAddr addr, u32 size);
+    /// Volatile pages now, and bytes copied for them since this was last asked
+    std::pair<u32, u64> TakeSnapshotFigures();
+    /// Pages copied for commands that are done, and how many of those copies the decoder
+    /// read, since this was last asked
+    std::pair<u64, u64> TakeSnapshotReadFigures();
+    /// Of the volatile pages now: how many had a copy read by the decoder within the last 256
+    /// commands that came with copies, within the last 2048, longer ago, and never; where
+    /// the first and the last of them are, and in how many runs of pages next to each other.
+    /// And how many pages were forgotten for not being read (since this was last asked).
+    struct VolatileAges {
+        std::array<u32, 4> read{};
+        /// How many of the pages the decoder last read as each GpuReference, and how many of
+        /// those had a copy read within 256 commands
+        std::array<u32, 5> kinds{};
+        std::array<u32, 5> kinds_read{};
+        PAddr first{};
+        PAddr last{};
+        u32 runs{};
+        u32 forgotten{};
+        /// Pages armed again since they were left alone, and those of them written again
+        u32 armed_again{};
+        u32 written_again{};
+    };
+    VolatileAges VolatileAgesNow();
+    /// Writes of the game to pages that are shut because the emulated GPU writes them, which
+    /// waited for the decoder, since this was last asked: by how long ago the emulated GPU was
+    /// last known to write there (within 2 VBlanks, within 4 seconds, longer ago), how many of
+    /// them touched nothing a surface covers, how many pages have been taken to be the game's
+    /// again, and the pages most of them went to with how many and the VBlanks since then.
+    struct GpuWrittenFigures {
+        std::array<u32, 3> waited{};
+        u32 beside_surfaces{};
+        u32 given_back{};
+        struct Page {
+            PAddr address;
+            u32 times;
+            u64 age;
+        };
+        std::vector<Page> most;
+    };
+    GpuWrittenFigures TakeGpuWrittenFigures();
+    void Disarm(PAddr addr, u32 size, bool written);
+
+    /// For what the rasterizer gives the game late (a small image the game reads back every
+    /// frame): the game's reads of the stretch go to memory as it is, without the rasterizer
+    /// being asked, for as long as late writes for it keep coming (emulation thread).
+    void ExemptReads(PAddr addr, u32 size);
+    /// Bytes for the emulated memory that are put there at the next VBlank (any thread)
+    void PostLateWrite(PAddr addr, std::vector<u8>&& bytes);
+    /// Once a VBlank, on the emulation thread
+    void ApplyLateWrites();
+    /// Frees every page that is armed or shut, to be armed again at the next hand-over. With
+    /// the decoder idle: before the emulated system's state is written out, page tables and
+    /// all.
+    void DisarmAll();
+
+    /// Resets page tables, markers, cell/guard state, and late writes in place while keeping
+    /// the shared host backing (FCRAM/VRAM/N3DS/DSP) alive for fast save-state loads.
+    void ResetForStateLoad();
+
+    /// Announces a host-side write to a physical FCRAM/VRAM range before raw backing memory is
+    /// modified (e.g. kernel allocation zeroing, AAC PCM writeback, Luma physical alias).
+    /// Zero-cost fast path when no page in the range carries a rasterizer or GPU-guard mark.
+    void InvalidatePhysicalRegion(PAddr addr, u32 size);
+
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
 
     /// Gets a pointer to the memory region beginning at the specified physical address.
     u8* GetPhysicalPointer(PAddr address);
+
+    /// How many bytes from the physical address on are in the same stretch of the emulated
+    /// memory as it, which GetPhysicalPointer's pointer may be read for; none where the
+    /// address is in no memory. Unlike GetPhysicalPointer it writes nothing to the log.
+    u32 PhysicalBytesFrom(PAddr address) const;
 
     /// Returns a reference to the memory region beginning at the specified physical address
     MemoryRef GetPhysicalRef(PAddr address);
@@ -704,6 +1057,13 @@ public:
     void RegisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
 
     void UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
+
+    /// Profile builds: writes of the game into [start, start + size) (a watchpoint covers its
+    /// pages, see RegisterWatchpoint) are noted, and the core is asked to stop so that where the
+    /// write came from can be read off its registers (TakeDebugWatchHit). Size 0: none.
+    void SetDebugWatch(VAddr start, u32 size);
+    /// The last such write since the last call, if any: its address and value
+    bool TakeDebugWatchHit(VAddr& address, u32& value);
 
 private:
     template <typename T>
@@ -749,11 +1109,16 @@ private:
 
     void MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef memory, PageType type);
 
+    /// RasterizerMarkRegionCached and RasterizerMarkRegionWatched: sets or takes back one of
+    /// the two marks and gives each page the state the two together ask for
+    void MarkRegionForRasterizer(PAddr start, u32 size, bool set, int mark);
+
+    /// Shows the page in the host's view readable only, or not at all, as its marks ask for
+    void ApplyReadThrough(PageTable& page_table, VAddr vaddr);
+
 private:
     class Impl;
     std::unique_ptr<Impl> impl;
-
-    PhysMemRegionInfo phys_mem_region_info_cache{};
 
     friend class boost::serialization::access;
     template <class Archive>

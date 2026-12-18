@@ -1,6 +1,6 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -32,6 +32,11 @@ enum class InitClock : u32 {
 
 enum class InitTicks : u32 {
     Random = 0,
+    Fixed = 1,
+};
+
+enum class BatteryLevelSource : u32 {
+    System = 0,
     Fixed = 1,
 };
 
@@ -114,6 +119,29 @@ enum class AudioEmulation : u32 {
     LLEMultithreaded = 2,
 };
 
+enum class AntiAliasingMethod : u32 {
+    None = 0,
+    MSAAx2 = 1,
+    MSAAx4 = 2,
+    MSAAx8 = 3,
+    MSAAx16 = 4,
+};
+
+static inline u8 GetAntiAliasingSampleCount(AntiAliasingMethod antialiasing_method) {
+    switch (antialiasing_method) {
+    case AntiAliasingMethod::MSAAx2:
+        return 2;
+    case AntiAliasingMethod::MSAAx4:
+        return 4;
+    case AntiAliasingMethod::MSAAx8:
+        return 8;
+    case AntiAliasingMethod::MSAAx16:
+        return 16;
+    default:
+        return 1;
+    }
+}
+
 enum class TextureFilter : u32 {
     NoFilter = 0,
     Anime4K = 1,
@@ -127,6 +155,27 @@ enum class TextureSampling : u32 {
     GameControlled = 0,
     NearestNeighbor = 1,
     Linear = 2,
+};
+
+/// What becomes of a draw whose shaders are still being compiled in the background (Vulkan)
+enum class StandInShaders : u32 {
+    /// It is left out until they are there
+    Off = 0,
+    /// It is drawn with a stand-in for them where the GPU can shade that coarsely for the frames
+    /// it is used, which then cost about what the game's own shaders do; left out elsewhere
+    Auto = 1,
+    /// It is drawn with the stand-in on any GPU that can have it at once. Shaded pixel by pixel
+    /// the stand-in takes several times as long as the shader it stands in for.
+    On = 2,
+};
+
+/// How the console's screens are brought to the size they are shown in
+enum class ScreenUpscaling : u32 {
+    Filter = 0,
+    SGSR1 = 1,
+    SGSR1Edge = 2,
+    Light = 3,
+    Cubic = 4,
 };
 
 enum class AspectRatio : u32 {
@@ -484,6 +533,11 @@ struct Values {
 
     // Core
     Setting<bool> use_cpu_jit{true, Keys::use_cpu_jit};
+    Setting<bool> use_fastinterp{true, Keys::use_fastinterp};
+    /// With the JIT on: run the emulated program's code on the host's processor as it is, where
+    /// the host can run 32-bit ARM code (Android), the JIT taking only what that cannot run. Off
+    /// unless asked for, also where the host's cores can: the JIT runs everything then.
+    Setting<bool> use_native_execution{false, Keys::use_native_execution};
     SwitchableSetting<s32, true> cpu_clock_percentage{100, 5, 400, Keys::cpu_clock_percentage};
     SwitchableSetting<bool> is_new_3ds{true, Keys::is_new_3ds};
     SwitchableSetting<bool> lle_applets{true, Keys::lle_applets};
@@ -505,6 +559,10 @@ struct Values {
     Setting<s64> init_time_offset{0, Keys::init_time_offset};
     Setting<InitTicks> init_ticks_type{InitTicks::Random, Keys::init_ticks_type};
     Setting<s64> init_ticks_override{0, Keys::init_ticks_override};
+    Setting<BatteryLevelSource> battery_state_source{BatteryLevelSource::System,
+                                                     Keys::battery_state_source};
+    Setting<bool> battery_charging{true, Keys::battery_charging};
+    SwitchableSetting<u8, true> battery_level{0, 0, 4, Keys::battery_level};
     Setting<bool> plugin_loader_enabled{false, Keys::plugin_loader};
     Setting<bool> allow_plugin_loader{true, Keys::allow_plugin_loader};
     Setting<u16> steps_per_hour{0, Keys::steps_per_hour};
@@ -534,7 +592,11 @@ struct Values {
     Setting<bool> dump_command_buffers{false, Keys::dump_command_buffers};
     SwitchableSetting<bool> spirv_shader_gen{true, Keys::spirv_shader_gen};
     SwitchableSetting<bool> disable_spirv_optimizer{true, Keys::disable_spirv_optimizer};
-    SwitchableSetting<bool> async_shader_compilation{false, Keys::async_shader_compilation};
+    SwitchableSetting<bool> async_shader_compilation{true, Keys::async_shader_compilation};
+    /// Vulkan: whether a draw whose shaders are still being compiled in the background is drawn
+    /// with a stand-in for them, not left out until they are there (Vulkan::StandIn)
+    SwitchableSetting<StandInShaders> stand_in_shaders{StandInShaders::Auto,
+                                                       Keys::stand_in_shaders};
     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
 #ifdef ANDROID
@@ -542,23 +604,37 @@ struct Values {
 #else
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};
 #endif
+    SwitchableSetting<bool> use_limit_frames_ahead_of_gpu{false,
+                                                          Keys::use_limit_frames_ahead_of_gpu};
     SwitchableSetting<bool> use_skip_duplicate_frames{true, Keys::use_skip_duplicate_frames};
     SwitchableSetting<bool> shaders_accurate_mul{true, Keys::shaders_accurate_mul};
-#ifdef ANDROID // TODO: Fuck this -OS
-    SwitchableSetting<bool> use_vsync{false, Keys::use_vsync};
-#else
     SwitchableSetting<bool> use_vsync{true, Keys::use_vsync};
-#endif
     SwitchableSetting<bool> use_display_refresh_rate_detection{
         true, Keys::use_display_refresh_rate_detection};
     Setting<bool> use_shader_jit{true, Keys::use_shader_jit};
-    SwitchableSetting<u32, true> resolution_factor{1, 0, 18, Keys::resolution_factor};
+    /// 0 for one that goes by the size of the window; in steps of a quarter, see
+    /// Common::ResolutionScale
+    SwitchableSetting<float, true> resolution_factor{1.f, 0.f, 18.f, Keys::resolution_factor};
+    /// The bottom screen's own resolution scale, in steps of a quarter; 0 for the top screen's
+    /// (resolution_factor). See VideoCore::RendererBase::GetBottomResolutionScaleFactor.
+    SwitchableSetting<float, true> bottom_resolution_factor{0.f, 0.f, 18.f,
+                                                            Keys::bottom_resolution_factor};
+    SwitchableSetting<bool> dynamic_resolution{false, Keys::dynamic_resolution};
+    SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};
     SwitchableSetting<double, true> turbo_limit{200, 0, 1000, Keys::turbo_limit};
     SwitchableSetting<TextureFilter> texture_filter{TextureFilter::NoFilter, Keys::texture_filter};
     SwitchableSetting<TextureSampling> texture_sampling{TextureSampling::GameControlled,
                                                         Keys::texture_sampling};
+    /// How many times as often as the 3DS's the emulated display refreshes: 1 (60 Hz) or 2
+    /// (120 Hz, for frame-rate patches that run a game at twice its rate)
+    /// The app's built-in frame-rate mod chosen for a game (its folder name, empty: none), set per
+    /// game on the Mods screen; see FileSys::BundledMods
+    Setting<std::string> fps_mod{"", Keys::fps_mod};
+    /// External mod folders enabled for a game (under load/mods/<TID>/external/, joined by '+'),
+    /// set per game on the Mods screen
+    Setting<std::string> external_mods{"", Keys::external_mods};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
                                                              Keys::delay_game_render_thread_us};
     SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};
@@ -591,6 +667,7 @@ struct Values {
     Setting<u16> custom_bottom_height{480, Keys::custom_bottom_height};
     Setting<u16> custom_second_layer_opacity{100, Keys::custom_second_layer_opacity};
     SwitchableSetting<AspectRatio> aspect_ratio{AspectRatio::Default, Keys::aspect_ratio};
+    SwitchableSetting<bool> wide_top_screen{false, Keys::wide_top_screen};
     SwitchableSetting<bool> screen_top_stretch{false, Keys::screen_top_stretch};
     Setting<u16> screen_top_leftright_padding{0, Keys::screen_top_leftright_padding};
     Setting<u16> screen_top_topbottom_padding{0, Keys::screen_top_topbottom_padding};
@@ -627,15 +704,32 @@ struct Values {
     Setting<s32> cardboard_y_shift{0, Keys::cardboard_y_shift};
 
     SwitchableSetting<bool> filter_mode{true, Keys::filter_mode};
+    SwitchableSetting<ScreenUpscaling> screen_upscaling{ScreenUpscaling::Filter,
+                                                        Keys::screen_upscaling};
+    /// How much the upscalers sharpen, in percent. (Of Snapdragon Game Super Resolution 100 is half
+    /// of its own default, and closer to a picture drawn at that size than that.)
+    SwitchableSetting<u32, true> screen_upscaling_sharpness{100, 0, 200,
+                                                            Keys::screen_upscaling_sharpness};
+    /// Whether the bottom screen is upscaled as well
+    SwitchableSetting<bool> screen_upscaling_bottom{false, Keys::screen_upscaling_bottom};
+    /// Whether a screen shown smaller than the image it was rendered into (a resolution above the
+    /// display's) gets, for each pixel of the display, the average of the image's pixels it
+    /// covers, in place of one filtered sample
+    SwitchableSetting<bool> screen_supersampling{false, Keys::screen_supersampling};
+    /// Percent of the display's lines and columns that are drawn, the display makes up the rest
+    SwitchableSetting<u32, true> output_resolution{100, 30, 100, Keys::output_resolution};
     SwitchableSetting<std::string> pp_shader_name{"None (builtin)", Keys::pp_shader_name};
     SwitchableSetting<std::string> anaglyph_shader_name{"Dubois (builtin)",
                                                         Keys::anaglyph_shader_name};
+    /// A RetroArch shader preset (.slangp) the screens are drawn with, as a path in the folder
+    /// of libretro's shader pack (VideoCore::GetShaderPresetFolder); none where empty. Vulkan only.
+    SwitchableSetting<std::string> shader_preset{"", Keys::shader_preset};
 
     SwitchableSetting<bool> dump_textures{false, Keys::dump_textures};
     SwitchableSetting<bool> custom_textures{false, Keys::custom_textures};
     SwitchableSetting<bool> preload_textures{false, Keys::preload_textures};
     SwitchableSetting<bool> async_custom_loading{true, Keys::async_custom_loading};
-    SwitchableSetting<bool> disable_right_eye_render{false, Keys::disable_right_eye_render};
+    SwitchableSetting<bool> disable_right_eye_render{true, Keys::disable_right_eye_render};
 
     // Audio
     bool audio_muted;
@@ -649,6 +743,9 @@ struct Values {
     SwitchableSetting<float, true> volume{1.f, 0.f, 1.f, Keys::volume};
     Setting<AudioCore::SinkType> output_type{AudioCore::SinkType::Auto, Keys::output_type};
     Setting<std::string> output_device{"Auto", Keys::output_device};
+#ifdef ENABLE_QT
+    Setting<bool> bypass_audio_effects{false, Keys::bypass_audio_effects};
+#endif
     Setting<AudioCore::InputType> input_type{AudioCore::InputType::Auto, Keys::input_type};
     Setting<std::string> input_device{"Auto", Keys::input_device};
     SwitchableSetting<bool> simulate_headphones_plugged{false, Keys::simulate_headphones_plugged};
@@ -665,6 +762,11 @@ struct Values {
     Setting<bool> use_gdbstub{false, Keys::use_gdbstub};
     Setting<u16> gdbstub_port{24689, Keys::gdbstub_port};
     Setting<bool> instant_debug_log{false, Keys::instant_debug_log};
+    /// Reads of a game's data take as long as they do from a game card (about 2 MB a second),
+    /// not as long as they do from the SD card. Loading takes several times longer with it. A
+    /// game can depend on it: Ridge Racer 3D's loader drops queued files when a read is done
+    /// within one pass of its main loop (FileSys::RomFSDelayGenerator)
+    Setting<bool> game_card_read_timing{false, Keys::game_card_read_timing};
     Setting<bool> enable_rpc_server{false, Keys::enable_rpc_server};
     Setting<bool> toggle_unique_data_console_type{false, Keys::toggle_unique_data_console_type};
     Setting<bool> enable_exception_handler{false, Keys::enable_exception_handler};

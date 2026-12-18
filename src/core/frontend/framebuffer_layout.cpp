@@ -1,6 +1,6 @@
 // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <cmath>
 
@@ -16,12 +16,69 @@ static constexpr float TOP_SCREEN_ASPECT_RATIO =
 static constexpr float BOT_SCREEN_ASPECT_RATIO =
     static_cast<float>(Core::kScreenBottomHeight) / Core::kScreenBottomWidth;
 
-u32 FramebufferLayout::GetScalingRatio() const {
-    if (is_rotated) {
-        return static_cast<u32>(((top_screen.GetWidth() - 1) / Core::kScreenTopWidth) + 1);
-    } else {
-        return static_cast<u32>(((top_screen.GetWidth() - 1) / Core::kScreenTopHeight) + 1);
+bool IsTopScreenWide() {
+    if (!Settings::values.wide_top_screen.GetValue()) {
+        return false;
     }
+#if defined(ENABLE_OPENGL) || defined(ENABLE_SOFTWARE_RENDERER)
+    // With Vulkan only, where the build has another renderer that could be set
+    return Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
+#else
+    // (Vulkan is the one renderer of this build, whatever an older setting says)
+    return true;
+#endif
+}
+
+/// The width the top screen is shown in for its height of 240: its own, or that of 16:9
+static u32 TopScreenWidth() {
+    static constexpr u32 WIDE_WIDTH = (Core::kScreenTopHeight * 16 + 8) / 9;
+    return IsTopScreenWide() ? WIDE_WIDTH : Core::kScreenTopWidth;
+}
+
+Common::ResolutionScale FramebufferLayout::GetScalingRatio() const {
+    // Shown wider than it is, it is drawn in what its height needs, 4.5 times at 1080 lines and
+    // not 4.8 times for the width: that falls short of the display by as much as it is stretched
+    if (IsTopScreenWide() && is_rotated) {
+        return Common::ResolutionScale::Covering(top_screen.GetHeight(), Core::kScreenTopHeight);
+    }
+    return Common::ResolutionScale::Covering(
+        top_screen.GetWidth(), is_rotated ? Core::kScreenTopWidth : Core::kScreenTopHeight);
+}
+
+bool FramebufferLayout::IsWithinTouchscreen(unsigned framebuffer_x, unsigned framebuffer_y) const {
+    if (!bottom_screen_enabled) {
+        return false;
+    }
+
+    if (framebuffer_x > width / 2 &&
+        render_3d_mode == Settings::StereoRenderOption::SideBySideFull) {
+        framebuffer_x = static_cast<unsigned>(framebuffer_x - width / 2);
+    }
+
+    // clang-format off
+    // ^- clang-format makes this code look REALLY ugly
+    if (render_3d_mode == Settings::StereoRenderOption::SideBySide) {
+        return (framebuffer_y >= bottom_screen.top &&
+                framebuffer_y < bottom_screen.bottom &&
+                ((framebuffer_x >= bottom_screen.left / 2 &&
+                  framebuffer_x < bottom_screen.right / 2) ||
+                 (framebuffer_x >= (bottom_screen.left / 2) + (width / 2) &&
+                  framebuffer_x < (bottom_screen.right / 2) + (width / 2))));
+    } else if (render_3d_mode == Settings::StereoRenderOption::CardboardVR) {
+        return (framebuffer_y >= bottom_screen.top &&
+                framebuffer_y < bottom_screen.bottom &&
+                ((framebuffer_x >= bottom_screen.left &&
+                  framebuffer_x < bottom_screen.right) ||
+                 (framebuffer_x >= cardboard.bottom_screen_right_eye + (width / 2) &&
+                  framebuffer_x < cardboard.bottom_screen_right_eye +
+                                      bottom_screen.GetWidth() + (width / 2))));
+    } else {
+        return (framebuffer_y >= bottom_screen.top &&
+                framebuffer_y < bottom_screen.bottom &&
+                framebuffer_x >= bottom_screen.left &&
+                framebuffer_x < bottom_screen.right);
+    }
+    // clang-format on
 }
 
 // Finds the largest size subrectangle contained in window area that is confined to the aspect ratio
@@ -62,7 +119,10 @@ FramebufferLayout DefaultFrameLayout(u32 width, u32 height, bool swapped, bool u
 FramebufferLayout PortraitTopFullFrameLayout(u32 width, u32 height, bool swapped, bool upright) {
     ASSERT(width > 0);
     ASSERT(height > 0);
-    const float scale_factor = swapped ? 1.25f : 0.8f;
+    // Both screens in the same width
+    const float scale_factor = swapped
+                                   ? static_cast<float>(TopScreenWidth()) / Core::kScreenBottomWidth
+                                   : static_cast<float>(Core::kScreenBottomWidth) / TopScreenWidth();
     FramebufferLayout res = LargeFrameLayout(width, height, swapped, upright, scale_factor,
                                              Settings::SmallScreenPosition::BelowLarge);
     const int shiftY = -(int)(swapped ? res.bottom_screen.top : res.top_screen.top);
@@ -84,7 +144,7 @@ FramebufferLayout PortraitOriginalLayout(u32 width, u32 height, bool swapped, bo
 }
 
 static FramebufferLayout SingleFrameLayoutForAspect(u32 width, u32 height, bool swapped, bool upright,
-                                                    Settings::AspectRatio aspect_ratio_setting) {
+                                                    Settings::AspectRatio aspect_ratio_setting, bool is_second_display = false) {
     ASSERT(width > 0);
     ASSERT(height > 0);
     // The drawing code needs at least somewhat valid values for both screens
@@ -95,8 +155,11 @@ static FramebufferLayout SingleFrameLayoutForAspect(u32 width, u32 height, bool 
     FramebufferLayout res{width, height, !swapped, swapped, {}, {}, !upright};
 
     Common::Rectangle<u32> screen_window_area{0, 0, width, height};
-    Common::Rectangle<u32> top_screen{0, 0, Core::kScreenTopWidth, Core::kScreenTopHeight};
+    const bool wide = IsTopScreenWide();
+    Common::Rectangle<u32> top_screen{0, 0, TopScreenWidth(), Core::kScreenTopHeight};
     Common::Rectangle<u32> bot_screen{0, 0, Core::kScreenBottomWidth, Core::kScreenBottomHeight};
+    const Common::Rectangle<u32> bot_screen_as_it_is =
+        MaxRectangle(screen_window_area, bot_screen, Settings::values.use_integer_scaling.GetValue());
 
     const float window_aspect_ratio = static_cast<float>(height) / static_cast<float>(width);
 
@@ -104,10 +167,16 @@ static FramebufferLayout SingleFrameLayoutForAspect(u32 width, u32 height, bool 
     case Settings::AspectRatio::Default:
         // this is the only one where we allow integer scaling to apply
         // also the only option on desktop
-        top_screen = MaxRectangle(screen_window_area, top_screen,
-                                  Settings::values.use_integer_scaling.GetValue());
-        bot_screen = MaxRectangle(screen_window_area, bot_screen,
-                                  Settings::values.use_integer_scaling.GetValue());
+        if (wide && !Settings::values.use_integer_scaling.GetValue()) {
+            // (To the pixel: 240 lines have no whole width in 16:9)
+            top_screen = MaxRectangle(
+                screen_window_area,
+                FramebufferLayout::GetAspectRatioValue(Settings::AspectRatio::R16_9));
+        } else {
+            top_screen = MaxRectangle(screen_window_area, top_screen,
+                                      Settings::values.use_integer_scaling.GetValue());
+        }
+        bot_screen = bot_screen_as_it_is;
         break;
     case Settings::AspectRatio::Stretch:
         top_screen = MaxRectangle(screen_window_area, window_aspect_ratio);
@@ -117,6 +186,11 @@ static FramebufferLayout SingleFrameLayoutForAspect(u32 width, u32 height, bool 
         float emulation_aspect_ratio = FramebufferLayout::GetAspectRatioValue(aspect_ratio_setting);
         top_screen = MaxRectangle(screen_window_area, emulation_aspect_ratio);
         bot_screen = MaxRectangle(screen_window_area, emulation_aspect_ratio);
+    }
+    if (wide || (is_second_display && aspect_ratio_setting != Settings::AspectRatio::Stretch)) {
+        // The shape is the top screen's: the bottom screen, on a second display say, keeps its own.
+        // (16:9 for the main display left bars on a second one of 4:3, its very shape)
+        bot_screen = bot_screen_as_it_is;
     }
 
     const bool stretched = (Settings::values.screen_top_stretch.GetValue() && !swapped) ||
@@ -146,9 +220,9 @@ static FramebufferLayout SingleFrameLayoutForAspect(u32 width, u32 height, bool 
     }
 }
 
-FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool upright) {
+FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool upright, bool is_second_display) {
     return SingleFrameLayoutForAspect(width, height, swapped, upright,
-                                     Settings::values.aspect_ratio.GetValue());
+                                     Settings::values.aspect_ratio.GetValue(), is_second_display);
 }
 
 FramebufferLayout LargeFrameLayout(u32 width, u32 height, bool swapped, bool upright,
@@ -169,8 +243,8 @@ FramebufferLayout LargeFrameLayout(u32 width, u32 height, bool swapped, bool upr
     u32 large_height = swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight;
     u32 small_height = static_cast<u32>(swapped ? Core::kScreenTopHeight / scale_factor
                                                 : Core::kScreenBottomHeight / scale_factor);
-    u32 large_width = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
-    u32 small_width = static_cast<u32>(swapped ? Core::kScreenTopWidth / scale_factor
+    u32 large_width = swapped ? Core::kScreenBottomWidth : TopScreenWidth();
+    u32 small_width = static_cast<u32>(swapped ? TopScreenWidth() / scale_factor
                                                : Core::kScreenBottomWidth / scale_factor);
 
     u32 emulation_width;
@@ -281,7 +355,11 @@ FramebufferLayout HybridScreenLayout(u32 width, u32 height, bool swapped, bool u
     }
 
     // use Large Screen layout with these specific ratios to get two of the pieces
-    const float scale_factor = swapped ? 2.25 : 1.8;
+    // (2.25 and 1.8 for the top screen in its own shape: the column beside the large screen then
+    // has room for both screens, each in its shape)
+    const float scale_factor =
+        swapped ? 1.f + static_cast<float>(TopScreenWidth()) / Core::kScreenBottomWidth
+                : 1.f + static_cast<float>(Core::kScreenBottomWidth) / TopScreenWidth();
     const Settings::SmallScreenPosition pos = swapped ? Settings::SmallScreenPosition::TopRight
                                                       : Settings::SmallScreenPosition::BottomRight;
     // always pass false as the upright value here, as it is being handled here not there
@@ -321,10 +399,12 @@ FramebufferLayout AndroidSecondaryLayout(u32 width, u32 height) {
         Settings::values.secondary_display_layout.GetValue();
     switch (layout) {
     case Settings::SecondaryDisplayLayout::TopScreenOnly:
-        return SingleFrameLayout(width, height, false, Settings::values.upright_screen.GetValue());
+        return SingleFrameLayout(width, height, false, Settings::values.upright_screen.GetValue(),
+                                 true);
 
     case Settings::SecondaryDisplayLayout::BottomScreenOnly:
-        return SingleFrameLayout(width, height, true, Settings::values.upright_screen.GetValue());
+        return SingleFrameLayout(width, height, true, Settings::values.upright_screen.GetValue(),
+                                 true);
     case Settings::SecondaryDisplayLayout::SideBySide:
         return LargeFrameLayout(width, height, false, Settings::values.upright_screen.GetValue(),
                                 1.0f, Settings::SmallScreenPosition::MiddleRight);
@@ -343,7 +423,7 @@ FramebufferLayout AndroidSecondaryLayout(u32 width, u32 height) {
     case Settings::SecondaryDisplayLayout::OppositeScreenOnly:
     default:
         return SingleFrameLayout(width, height, !Settings::values.swap_screen.GetValue(),
-                                 Settings::values.upright_screen.GetValue());
+                                 Settings::values.upright_screen.GetValue(), true);
     }
 #endif
 }
@@ -424,17 +504,19 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
 
             break;
         case Settings::PortraitLayoutOption::PortraitTopFullWidth:
-            width = Core::kScreenTopWidth * res_scale;
-            // clang-format off
-            height = (static_cast<int>(Core::kScreenTopHeight + Core::kScreenBottomHeight * 1.25) *
-                     res_scale) + gap;
-            // clang-format on
+            width = TopScreenWidth() * res_scale;
+            height = (static_cast<u32>(Core::kScreenTopHeight + Core::kScreenBottomHeight *
+                                                                    static_cast<double>(width) /
+                                                                    res_scale /
+                                                                    Core::kScreenBottomWidth) *
+                      res_scale) +
+                     gap;
             layout =
                 PortraitTopFullFrameLayout(width, height, Settings::values.swap_screen.GetValue(),
                                            Settings::values.upright_screen.GetValue());
             break;
         case Settings::PortraitLayoutOption::PortraitOriginal:
-            width = Core::kScreenTopWidth * res_scale;
+            width = TopScreenWidth() * res_scale;
             height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * res_scale;
             layout = PortraitOriginalLayout(width, height, Settings::values.swap_screen.GetValue());
             break;
@@ -460,7 +542,7 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
                 width = Core::kScreenBottomWidth * res_scale;
                 height = Core::kScreenBottomHeight * res_scale;
             } else {
-                width = Core::kScreenTopWidth * res_scale;
+                width = TopScreenWidth() * res_scale;
                 height = Core::kScreenTopHeight * res_scale;
             }
             if (Settings::values.upright_screen.GetValue()) {
@@ -474,10 +556,11 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
 
         case Settings::LayoutOption::LargeScreen: {
             const bool swapped = Settings::values.swap_screen.GetValue();
-            const int largeWidth = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
+            const int topWidth = static_cast<int>(TopScreenWidth());
+            const int largeWidth = swapped ? Core::kScreenBottomWidth : topWidth;
             const int largeHeight = swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight;
             const int smallWidth =
-                static_cast<int>((swapped ? Core::kScreenTopWidth : Core::kScreenBottomWidth) /
+                static_cast<int>((swapped ? topWidth : Core::kScreenBottomWidth) /
                                  Settings::values.large_screen_proportion.GetValue());
             const int smallHeight =
                 static_cast<int>((swapped ? Core::kScreenTopHeight : Core::kScreenBottomHeight) /
@@ -505,7 +588,7 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
             break;
         }
         case Settings::LayoutOption::SideScreen:
-            width = (Core::kScreenTopWidth + Core::kScreenBottomWidth) * res_scale + gap;
+            width = (TopScreenWidth() + Core::kScreenBottomWidth) * res_scale + gap;
             height = Core::kScreenTopHeight * res_scale;
 
             if (Settings::values.upright_screen.GetValue()) {
@@ -521,10 +604,13 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
             if (Settings::values.swap_screen.GetValue()) {
                 width = Core::kScreenBottomWidth;
             } else {
-                width = Core::kScreenTopWidth;
+                width = TopScreenWidth();
             }
-            // 2.25f comes from HybridScreenLayout's scale_factor value.
-            width = static_cast<int>((width + (Core::kScreenTopWidth / 2.25f)) * res_scale);
+            // The column beside the large screen, as in HybridScreenLayout
+            width = static_cast<int>(
+                (width + (TopScreenWidth() /
+                          (1.f + static_cast<float>(TopScreenWidth()) / Core::kScreenBottomWidth))) *
+                res_scale);
 
             if (Settings::values.upright_screen.GetValue()) {
                 std::swap(width, height);
@@ -535,7 +621,7 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
             break;
         case Settings::LayoutOption::Default:
         default:
-            width = Core::kScreenTopWidth * res_scale;
+            width = TopScreenWidth() * res_scale;
             height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * res_scale + gap;
 
             if (Settings::values.upright_screen.GetValue()) {

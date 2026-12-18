@@ -1,6 +1,6 @@
 // Copyright 2024-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -9,6 +9,9 @@
 namespace VideoCore {
 class GPU;
 
+/// Leaves out the command lists and the transfer for the right eye's image, going by the order
+/// in which a game renders and transfers the two. FrameLiveness has taken its place and goes
+/// by where the results end up; this one is kept for comparing against.
 class RightEyeDisabler {
 public:
     RightEyeDisabler(GPU& gpu) : gpu{gpu} {}

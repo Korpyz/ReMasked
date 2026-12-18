@@ -31,6 +31,29 @@
 #include "core/system_titles.h"
 #include "network/network.h"
 
+#if defined(__ANDROID__) && defined(ENABLE_MM3D_PRESENTATION)
+#include <atomic>
+#include <cryptopp/sha.h>
+#include <fmt/ranges.h>
+#include "core/file_sys/patch.h"
+#include "mm3d/high_refresh.h"
+#include "video_core/gpu.h"
+
+namespace MM3D {
+static std::atomic_bool high_refresh_requested{false};
+
+void RequestHighRefresh(bool enabled) {
+    high_refresh_requested.store(enabled);
+}
+
+static std::string Digest(const u8* bytes, std::size_t size) {
+    std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest;
+    CryptoPP::SHA256().CalculateDigest(digest.data(), bytes, size);
+    return fmt::format("{:02x}", fmt::join(digest, ""));
+}
+} // namespace MM3D
+#endif
+
 namespace Loader {
 
 using namespace Common::Literals;
@@ -168,6 +191,43 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
             return patch_result;
 
+#if defined(__ANDROID__) && defined(ENABLE_MM3D_PRESENTATION)
+        if (program_id == 0x0004000000125500ULL && MM3D::high_refresh_requested.load()) {
+            // Validate the resulting executable after the normal Restoration BPS has run.
+            // Other mods, even those using the same title ID, can move the hook sites.
+            const auto& header = overlay_ncch->exheader_header;
+            if (MM3D::Digest(reinterpret_cast<const u8*>(&header), sizeof(header)) !=
+                    "8ec1b20a0704b623e457edea53eaf483ab151915704e84c45ea142908d005fab" ||
+                MM3D::Digest(code.data(), code.size()) !=
+                    "4f37a8158551d2175657eccd9748cf664d0f2f268754b9212e53ebbc5d2bdb7a") {
+                LOG_ERROR(Loader, "120 FPS requires the ReMasked USA Rev 1 Restoration executable");
+                return ResultStatus::ErrorPatches;
+            }
+            const auto path = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) +
+                              "mm3d-local/rf-120.ips";
+            FileUtil::IOFile file(path, "rb");
+            std::vector<u8> ips(3184);
+            if (!file || file.GetSize() != ips.size() ||
+                file.ReadBytes(ips.data(), ips.size()) != ips.size() ||
+                MM3D::Digest(ips.data(), ips.size()) !=
+                    "71512d1dc4406a36a51727e98eecdce52dcc73d4237c6c4f22355b2303438229") {
+                LOG_ERROR(Loader, "120 FPS timing patch is missing or invalid");
+                return ResultStatus::ErrorPatches;
+            }
+            // RF's PR variant stores its routines above the original mapped data.
+            constexpr u32 required_bss_pages = (0x26649C + 0xFFF) & ~0xFFF;
+            auto& data = codeset->DataSegment();
+            data.size += required_bss_pages - bss_page_size;
+            code.resize(static_cast<std::size_t>(data.offset) + data.size, 0);
+            if (FileSys::Patch::ApplyIpsPatch(ips, code) != ResultStatus::Success)
+                return ResultStatus::ErrorPatches;
+            double_refresh = true;
+            system.GPU().EnableDoubleRefresh();
+            // This mode runs native game frames, so its vertex work can use the RF GPU path.
+            Settings::values.use_hw_shader = true;
+            LOG_INFO(Loader, "Applied ReMasked USA Rev 1 RF timing patch and 120 Hz VBlank");
+        }
+#endif
         codeset->entrypoint = codeset->CodeSegment().addr;
         codeset->memory = std::move(code);
 

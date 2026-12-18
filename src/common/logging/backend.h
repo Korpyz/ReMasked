@@ -1,6 +1,6 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
 
@@ -26,6 +26,11 @@ void Start();
 void Stop();
 
 void DisableLoggingInTests();
+
+/// Writes what the log file's buffer holds to the file, for a reader that is about to take the
+/// file while the logger goes on (sharing the log). Entries still waiting for the logger's
+/// thread are not in it yet.
+void Flush();
 
 /**
  * The global filter will prevent any messages from even being processed if they are filtered.

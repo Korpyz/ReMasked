@@ -1,6 +1,6 @@
 // Copyright 2022-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -22,6 +22,8 @@ enum class CustomPixelFormat : u32;
 VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
+
+class ImageMemory;
 
 struct FormatTraits {
     bool transfer_support = false;
@@ -80,6 +82,11 @@ public:
         return allocator;
     }
 
+    /// Where the images of surfaces get their memory, or null: from the allocator
+    ImageMemory* Images() const {
+        return image_memory;
+    }
+
     /// Returns a list of the available physical devices
     std::span<const vk::PhysicalDevice> GetPhysicalDevices() const {
         return physical_devices;
@@ -104,6 +111,10 @@ public:
 
     // Shared by all windows using the optional dedicated presentation queue.
     std::mutex& PresentQueueMutex() const { return present_queue_mutex; }
+    /// Whether images are handed to the display on another queue than rendering is submitted to
+    bool HasSeparatePresentQueue() const {
+        return separate_present_queue;
+    }
 
     /// Returns true when a known debugging tool is attached.
     bool HasDebuggingToolAttached() const {
@@ -155,6 +166,11 @@ public:
         return index_type_uint8;
     }
 
+    /// Returns true when VK_EXT_robustness2 is supported
+    bool IsNullDescriptorSupported() const {
+        return null_descriptor;
+    }
+
     /// Returns true when VK_EXT_fragment_shader_interlock is supported
     bool IsFragmentShaderInterlockSupported() const {
         return fragment_shader_interlock;
@@ -163,6 +179,40 @@ public:
     /// Returns true when VK_KHR_image_format_list is supported
     bool IsImageFormatListSupported() const {
         return image_format_list;
+    }
+
+    /// Returns true when VK_EXT_separate_stencil_usage is supported: the stencil of a depth
+    /// image can then be declared for other uses than its depth
+    bool IsSeparateStencilUsageSupported() const {
+        return separate_stencil_usage;
+    }
+
+    /// The traits of an image that holds ETC1 blocks (ETC2 RGB8: sampled, copied, and a blit's
+    /// source), or none where the device cannot (VideoCore::SurfaceBase::keeps_etc_blocks)
+    const FormatTraits* GetEtcBlockTraits() const {
+        return etc_block_traits.native != vk::Format::eUndefined ? &etc_block_traits : nullptr;
+    }
+
+    /// Returns true when VK_GOOGLE_display_timing is supported
+    bool IsDisplayTimingSupported() const {
+        return display_timing;
+    }
+
+    /// Returns true when pipelines can be put together from separately built parts without
+    /// compiling anything again (VK_EXT_graphics_pipeline_library with fast linking)
+    bool IsGraphicsPipelineLibrarySupported() const {
+        return graphics_pipeline_library;
+    }
+
+    /// Returns true when VK_EXT_pipeline_creation_feedback is in use (profiling builds)
+    bool IsPipelineCreationFeedbackSupported() const {
+        return pipeline_creation_feedback;
+    }
+
+    /// How large a square of pixels a pipeline can have one fragment shade, as the logarithm of
+    /// its side: 0 a pixel (no VK_KHR_fragment_shading_rate), 1 two by two, 2 four by four
+    u32 MaxShadingRateLog2() const {
+        return max_shading_rate_log2;
     }
 
     /// Returns true when VK_EXT_pipeline_creation_cache_control is supported
@@ -200,6 +250,39 @@ public:
         return driver_id;
     }
 
+    /// Which of the app's own Turnip drivers is in use, 0 if it is another driver: the number
+    /// the driver gives in its info string (" azahar-vN"). From 21 on it has the cure for the
+    /// Adreno 650's hang at runs of draws that share a program.
+    u32 OwnDriverVersion() const {
+        return own_driver_version;
+    }
+
+    /// Whether a render pass that this GPU draws in tiles can lose the clear it begins with:
+    /// an Adreno 722 with Turnip. Where no draw of the pass goes, the target then keeps what it
+    /// held (the picture and the depth of some frames before, in upright stripes four pixels
+    /// wide or in coarse blocks), in some sessions and not in others. Seen where a scene's
+    /// first pass clears and draws on little of its target: Dead or Alive: Dimensions (its
+    /// character alone, 13 draws) and Hyrule Warriors Legends once its top screen had images
+    /// of its own (41 draws; the spin attack shows it, where the picture changes most from one
+    /// frame to the next). Not with every pass drawn direct, and not where the clear is a
+    /// command of its own before the pass. A pass that begins with clears gets them twice
+    /// there: as commands of their own first, so that memory holds the cleared colour and
+    /// depth whatever the tiles then write, and as what its tiles begin from, so that they are
+    /// not loaded (RenderManager::BeginRendering; `debug.azahar.experiment6` 524288 leaves the
+    /// first of the two out, as before).
+    bool LosesTileClears() const {
+        return driver_id == vk::DriverIdKHR::eMesaTurnip && properties.vendorID == 0x5143 &&
+               properties.deviceID == 0x43020100;
+    }
+
+    /// Whether the app's own driver says that it draws a pass that reads the target it writes
+    /// one primitive at a time, every draw of it (it renders every pass direct, on a GPU
+    /// without coherent caches for its framebuffer compression): draws then do not read their
+    /// own target in the pass
+    bool OwnPixelReadsByPrimitive() const {
+        return own_pixel_reads_by_primitive;
+    }
+
     /// Returns the current driver version provided in Vulkan-formatted version numbers.
     u32 GetDriverVersion() const {
         return properties.driverVersion;
@@ -213,6 +296,12 @@ public:
     /// Returns the vendor name reported from Vulkan.
     std::string_view GetVendorName() const {
         return vendor_name;
+    }
+
+    /// What the driver says of its own build (Mesa: its version and commit; Qualcomm: its build
+    /// numbers), which tells apart builds that give the same version number
+    std::string_view GetDriverInfo() const {
+        return driver_info;
     }
 
     /// Returns the list of available extensions.
@@ -255,6 +344,13 @@ public:
         return triangle_fan_supported;
     }
 
+    // Returns true when shaderStorageImageMultisample, sampleRateShading,
+    // VK_KHR_create_renderpass2, VK_KHR_depth_stencil_resolve
+    bool IsMultiSampleSupported() const {
+        return features.shaderStorageImageMultisample && features.sampleRateShading &&
+               create_renderpass2 && depth_stencil_resolve;
+    }
+
     /// Returns true if dynamic indices can be used inside shaders.
     bool IsImageArrayDynamicIndexSupported() const {
         return features.shaderSampledImageArrayDynamicIndexing;
@@ -277,7 +373,7 @@ public:
 
     /// Returns true if commands should be flushed at the end of each major renderpass
     bool ShouldFlush() const {
-        return driver_id == vk::DriverIdKHR::eArmProprietary ||
+        return (vk_without & 16) != 0 || driver_id == vk::DriverIdKHR::eArmProprietary ||
                driver_id == vk::DriverIdKHR::eQualcommProprietary;
     }
 
@@ -313,10 +409,15 @@ protected:
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceFeatures features;
     vk::DriverIdKHR driver_id;
+    u32 own_driver_version{};
+    bool own_pixel_reads_by_primitive{};
     DebugCallback debug_callback;
     std::string vendor_name;
+    std::string driver_info;
     VmaAllocator allocator{};
     mutable std::mutex present_queue_mutex;
+    /// (Owned; a plain pointer for the constructor in this header)
+    ImageMemory* image_memory{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;
     std::vector<vk::PhysicalDevice> physical_devices;
@@ -324,6 +425,7 @@ protected:
     std::array<FormatTraits, VideoCore::PIXEL_FORMAT_COUNT> format_table;
     std::array<FormatTraits, 10> custom_format_table;
     std::array<FormatTraits, 16> attrib_table;
+    FormatTraits etc_block_traits{};
     std::vector<std::string> available_extensions;
     u32 queue_family_index{0};
     bool triangle_fan_supported{true};
@@ -333,15 +435,26 @@ protected:
     bool extended_dynamic_state{};
     bool custom_border_color{};
     bool index_type_uint8{};
+    bool null_descriptor{};
     bool fragment_shader_interlock{};
     bool image_format_list{};
+    bool separate_stencil_usage{};
+    bool display_timing{};
+    bool create_renderpass2{};
+    bool depth_stencil_resolve{};
     bool pipeline_creation_cache_control{};
+    bool pipeline_creation_feedback{};
+    bool graphics_pipeline_library{};
+    u32 max_shading_rate_log2{};
     bool fragment_shader_barycentric{};
     bool shader_stencil_export{};
     bool external_memory_host{};
+    /// Profiling builds: the value of debug.azahar.vk_without, see CreateDevice
+    u32 vk_without{};
     u64 min_imported_host_pointer_alignment{};
     bool layered_rendering_supported{true};
     bool tooling_info{};
+    bool separate_present_queue{};
     bool debug_utils_supported{};
     bool has_nsight_graphics{};
     bool has_renderdoc{};

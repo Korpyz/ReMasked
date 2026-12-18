@@ -1,11 +1,14 @@
 // Copyright 2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <tsl/robin_map.h>
 
@@ -31,14 +34,26 @@ public:
     void Init(const std::atomic_bool& stop_loading,
               const VideoCore::DiskResourceLoadCallback& callback);
 
+    /// With `in_background` the source of a shader that is new is written by a worker, from a
+    /// copy of the program: nothing is returned and `pending` is set until it is there (about a
+    /// millisecond of work each, and a new scene brings several in one frame: 8 in a frame of
+    /// Kid Icarus: Uprising were 3 to 4 ms the drawing thread stood still for). Without it the
+    /// source is written here before this returns, as it has to be when draws wait for their
+    /// shaders.
     std::optional<std::pair<u64, Shader* const>> UseProgrammableVertexShader(
-        const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout);
+        const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout,
+        bool wide_top_screen, bool in_background, bool& pending);
     std::optional<std::pair<u64, Shader* const>> UseFragmentShader(
-        const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user, bool atlas = false);
+        const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
+        bool depth_from_viewport, bool host_scissor, bool color_unused, u32 rows_from_top,
+        u32 flat_zero = 0, u32 flat_one = 0, u32 own_pixel = 0, bool atlas = false);
     std::optional<std::pair<u64, Shader* const>> UseFixedGeometryShader(
         const Pica::RegsInternal& regs);
 
     GraphicsPipeline* GetPipeline(const PipelineInfo& info);
+
+    /// Waits until the pipelines queued while loading the cache are built
+    void WaitLoadCachedPipelines();
 
     u64 GetProgramID() const {
         return title_id;
@@ -124,7 +139,8 @@ private:
     static_assert(sizeof(VSProgramEntry) == 32784);
 
     struct FSConfigEntry {
-        static constexpr u8 EXPECTED_VERSION = 0;
+        // 1: shadow textures are gathered, with a sampler that does not filter
+        static constexpr u8 EXPECTED_VERSION = 1;
 
         u64 version; // Surprise tool that can help us later
 
@@ -142,13 +158,13 @@ private:
     static_assert(sizeof(GSConfigEntry) == 48);
 
     struct PLConfigEntry {
-        static constexpr u8 EXPECTED_VERSION = 0;
+        static constexpr u8 EXPECTED_VERSION = 1;
 
         u64 version; // Surprise tool that can help us later
 
         StaticPipelineInfo pl_info;
     };
-    static_assert(sizeof(PLConfigEntry) == 152);
+    static_assert(sizeof(PLConfigEntry) == 160);
 
     class CacheFile;
     class CacheEntry {
@@ -291,6 +307,13 @@ private:
 
         bool SwitchMode(CacheOpMode mode);
 
+        /// Cuts off what follows the last complete entry of the file. An entry that was
+        /// being appended when the process was killed, which on Android can be at any
+        /// moment, is left half written, and a file that does not end in a whole entry is
+        /// taken for malformed and started afresh: everything the game had gathered in it,
+        /// gone for one entry.
+        void DropTornTail();
+
     private:
         bool ReadFromFileCached(void* dst, size_t absolute_pos, size_t size);
 
@@ -310,6 +333,14 @@ private:
     std::string GetPLFile(u64 title_id, bool is_temp) const;
 
     bool RecreateCache(CacheFile& file, CacheFileType type);
+
+    /// Puts the file that was made anew in the place of the old one, once it is written out in full
+    void ReplaceCache(CacheFile& old_file, std::unique_ptr<CacheFile>& new_file,
+                      const std::string& new_path, const std::string& path);
+
+    /// Takes up a file that was made anew where that was cut short between the old one being deleted
+    /// and the new one taking its name
+    void RecoverCache(const std::string& new_path, const std::string& path);
 
     bool InitVSCache(const std::atomic_bool& stop_loading,
                      const VideoCore::DiskResourceLoadCallback& callback);
@@ -345,18 +376,50 @@ private:
     PipelineCache& parent;
     u64 title_id;
 
+    /// The vertex shaders by the hash of their source (several configurations give the same
+    /// source and share one) and the programs stored in the cache file: both also used by the
+    /// workers that write sources, under vertex_program_mutex
     std::unordered_map<u64, Shader> programmable_vertex_cache;
     std::unordered_map<u64, Shader*> programmable_vertex_map;
     std::unordered_set<u64> known_vertex_programs;
+    std::mutex vertex_program_mutex;
+
+    /// A vertex shader whose source a worker is writing. The worker sets the shader and then
+    /// the state, and does not touch this afterwards.
+    struct VertexGeneration {
+        enum State : u32 { Running, Done, Failed };
+        std::atomic<u32> state{Running};
+        Shader* shader{};
+    };
+    /// By configuration, until the drawing thread has taken the result; and the configurations
+    /// no source could be written for, which are not tried again (their draws have their
+    /// vertices shaded on the CPU)
+    std::unordered_map<u64, std::shared_ptr<VertexGeneration>> vertex_generations;
+    std::unordered_set<u64> failed_vertex_configs;
 
     std::unordered_map<u64, Shader> fragment_shaders;
 
     std::unordered_map<size_t, Shader> fixed_geometry_shaders;
     std::unordered_set<u64> known_geometry_shaders;
 
+    /// The parts the pipelines below are put together from, where the driver can do that. They
+    /// are told apart by the addresses of the shaders above, among other things, and have to
+    /// outlive the pipelines.
+    PipelineParts pipeline_parts;
     tsl::robin_map<u64, std::unique_ptr<GraphicsPipeline>, Common::IdentityHash<u64>>
         graphics_pipelines;
     std::unordered_set<u64> known_graphic_pipelines;
+    /// Returns the parts to build pipelines from, or nothing if they are built in one piece
+    PipelineParts* Parts();
+
+public:
+    /// Pipelines built in one piece in the background since the driver's cache was stored,
+    /// if the last of them is `quiet_ms` back or more, or there are `many` of them; none
+    /// otherwise. Counted anew after.
+    u32 TakeOptimizedPipelines(s64 quiet_ms, u32 many);
+
+private:
+    std::vector<GraphicsPipeline*> loaded_cached_pipelines;
 };
 
 } // namespace Vulkan

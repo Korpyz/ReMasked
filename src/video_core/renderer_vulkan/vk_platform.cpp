@@ -1,6 +1,6 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 // Include the vulkan platform specific header
 #if defined(ANDROID)
@@ -333,7 +333,7 @@ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
     // on machines without validation tools or overlays installed. Let the
     // filtering below remove any unavailable requested layers and continue.
     if (layer_properties.empty()) {
-        LOG_INFO(Render_Vulkan, "No optional Vulkan layers installed; continuing without layers");
+        LOG_WARNING(Render_Vulkan, "Instance layer properties list is empty");
     }
 
     boost::container::erase_if(layers, [&](const char* layer) -> bool {

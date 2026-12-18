@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include "common/hitch_tracker.h"
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -98,7 +100,19 @@ IVFCFile::IVFCFile(std::shared_ptr<RomFSReader> file,
 ResultVal<std::size_t> IVFCFile::Read(const u64 offset, const std::size_t length,
                                       u8* buffer) const {
     LOG_TRACE(Service_FS, "called offset={}, length={}", offset, length);
-    return romfs_file->ReadFile(offset, length, buffer);
+    if (!Common::Hitches::IsEnabled()) {
+        return romfs_file->ReadFile(offset, length, buffer);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto result = romfs_file->ReadFile(offset, length, buffer);
+    const auto elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    const auto guest_ms = delay_generator->GetReadDelayNs(length) / 1e6;
+    if (elapsed >= 5 || guest_ms >= 10) {
+        LOG_INFO(Service_FS, "Scene read {} bytes: host {:.2f} ms, guest delay {:.2f} ms",
+                 length, elapsed, guest_ms);
+    }
+    return result;
 }
 
 ResultVal<std::size_t> IVFCFile::Write(const u64 offset, const std::size_t length, const bool flush,

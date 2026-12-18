@@ -486,6 +486,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     movie.h
     nus_download.cpp
     nus_download.h
+    hle/kernel/wait_trace.cpp
+    memory/gpu_guard.cpp
     perf_stats.cpp
     perf_stats.h
     precompiled_headers.h
