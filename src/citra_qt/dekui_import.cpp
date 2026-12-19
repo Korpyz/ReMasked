@@ -277,20 +277,20 @@ void ChooseTextures(QWidget* parent, bool clear) {
     SyncTextureSource();
 }
 void SyncTranslationStatus() {
-    const std::filesystem::path load_dir =
-        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    const QString load_root = GameFolder::Root() + QStringLiteral("/user/load");
+    const std::filesystem::path load_dir = std::filesystem::path(load_root.toStdString());
     const std::string status = MM3D::TranslationPack::ActiveDescription(load_dir);
     std::scoped_lock lock{AndroidMenu::mutex};
     AndroidMenu::state.translation = status;
 }
 QString TranslationStatus() {
-    const std::filesystem::path load_dir =
-        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    const QString load_root = GameFolder::Root() + QStringLiteral("/user/load");
+    const std::filesystem::path load_dir = std::filesystem::path(load_root.toStdString());
     return QString::fromStdString(MM3D::TranslationPack::ActiveDescription(load_dir));
 }
 bool ChooseTranslation(QWidget* parent, bool clear) {
-    const std::filesystem::path load_dir =
-        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    const QString load_root = GameFolder::Root() + QStringLiteral("/user/load");
+    const std::filesystem::path load_dir = std::filesystem::path(load_root.toStdString());
     if (clear) {
         const bool ok = MM3D::TranslationPack::RemoveActive(load_dir);
         SyncTranslationStatus();

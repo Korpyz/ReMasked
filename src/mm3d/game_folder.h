@@ -118,7 +118,7 @@ inline QString DiagnoseCartridge(const QString& path) {
         if (program_id == 0x00040000000C5500ULL)
             return QStringLiteral("Found Majora's Mask 3D Japanese edition — a decrypted USA Rev 1 or European Rev 1 cartridge dump is required.");
         return QStringLiteral("Found Title ID %1 — a decrypted USA Rev 1 or European Rev 1 Majora's Mask 3D cartridge dump is required.")
-            .arg(program_id, 16, 16, QChar('0')).toUpper();
+            .arg(program_id, 16, 16, QLatin1Char('0')).toUpper();
     }
     if ((static_cast<unsigned char>(ncch[0x18f]) & 4U) == 0U)
         return QStringLiteral("This dump is still encrypted. Decrypt it on your 3DS with GodMode9 or a desktop decryptor with 7.x keys.");
@@ -184,7 +184,7 @@ inline QString Validate() {
         QString detected = program_id == 0x0004000000125500ULL ? QStringLiteral("Majora's Mask 3D USA")
             : program_id == 0x0004000000125600ULL ? QStringLiteral("Majora's Mask 3D EUR")
             : program_id == 0x00040000000C5500ULL ? QStringLiteral("Majora's Mask 3D JPN")
-            : QStringLiteral("Title ID %1").arg(program_id, 16, 16, QChar('0')).toUpper();
+            : QStringLiteral("Title ID %1").arg(program_id, 16, 16, QLatin1Char('0')).toUpper();
         return QStringLiteral("Found %1 — a decrypted %2 cartridge dump is required.").arg(detected, expected_label);
     }
     if ((static_cast<unsigned char>(ncch[0x18f]) & 4U) == 0U)
