@@ -21,6 +21,7 @@
 #import "SettingsPanel.h"
 #include "mm3d/touch_hud.h"
 #include "mm3d/simple_cheats.h"
+#include "mm3d/translation_pack.h"
 #include "touch_controls.h"
 #include "portrait_layout.h"
 #include <algorithm>
@@ -1567,9 +1568,67 @@ static constexpr std::array<const char*, 13> TouchControlNames{
         dispatch_async(dispatch_get_main_queue(), ^{ [self stageSaveImport:urls]; });
         return;
     }
+    if ([self.pickerPurpose isEqualToString:@"translation"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (urls.count) [self installTranslationPack:urls.firstObject]; });
+        return;
+    }
     [self importROM:urls.firstObject];
 }
 #endif
+- (std::filesystem::path)translationLoadDir {
+    NSURL* loadURL = [self.root URLByAppendingPathComponent:@"Azahar/load" isDirectory:YES];
+    return std::filesystem::path(loadURL.fileSystemRepresentation);
+}
+- (void)chooseTranslationPack {
+    if (self.live) return;
+#if TARGET_OS_TV
+    NSURL* incoming = [self.documents URLByAppendingPathComponent:@"TranslationPack" isDirectory:YES];
+    BOOL isDir = NO;
+    if ([NSFileManager.defaultManager fileExistsAtPath:incoming.path isDirectory:&isDir] && isDir) {
+        [self installTranslationPack:incoming];
+    } else {
+        [self settingsNotice:@"Transfer your extracted translation folder (containing romfs/ or message/) from your Mac as TranslationPack, then select Import translation pack again."];
+    }
+#else
+    auto picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.delegate = self;
+    self.pickerPurpose = @"translation";
+    [(self.presentedViewController ?: self) presentViewController:picker animated:YES completion:nil];
+#endif
+}
+- (void)installTranslationPack:(NSURL*)folderURL {
+    if (!folderURL || self.live) return;
+    const std::filesystem::path loadDir = [self translationLoadDir];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const BOOL access = [folderURL startAccessingSecurityScopedResource];
+        const auto result = MM3D::TranslationPack::InstallFromDirectory(
+            std::filesystem::path(folderURL.fileSystemRepresentation), loadDir);
+        if (access) [folderURL stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!result.ok) {
+                [self settingsNotice:[NSString stringWithUTF8String:result.error.c_str()]];
+                return;
+            }
+            NSString* message = [NSString stringWithFormat:@"Installed %s (%zu files). Start the game to use the new translation.",
+                result.pack_name.c_str(), result.copied_files];
+            if (result.skipped_protected > 0) {
+                message = [message stringByAppendingFormat:@" %zu ReMasked HUD layout(s) preserved.", result.skipped_protected];
+            }
+            [self settingsNotice:message];
+            if ([self.presentedViewController isKindOfClass:ReMaskedSettingsPanel.class]) {
+                [(ReMaskedSettingsPanel*)self.presentedViewController refreshSettings];
+            }
+        });
+    });
+}
+- (void)removeTranslationPack {
+    if (self.live) return;
+    const bool ok = MM3D::TranslationPack::RemoveActive([self translationLoadDir]);
+    [self settingsNotice:ok ? @"Custom translation pack removed." : @"Could not remove the installed translation pack."];
+    if ([self.presentedViewController isKindOfClass:ReMaskedSettingsPanel.class]) {
+        [(ReMaskedSettingsPanel*)self.presentedViewController refreshSettings];
+    }
+}
 - (void)importROM:(NSURL*)inputURL {
     if (!inputURL) return;
     if (self.live || self.importingROM || self.syncingDrive) return;
@@ -1578,19 +1637,19 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     NSURL* documents = self.documents;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const BOOL access = [inputURL startAccessingSecurityScopedResource];
-        const auto title = CartridgeProgramID(inputURL);
+        NSString* failure = DiagnoseAppleROM(inputURL);
+        const auto title = failure ? 0ULL : CartridgeProgramID(inputURL);
         const bool european = title == 0x0004000000125600ULL;
         NSURL* root = european ? [documents URLByAppendingPathComponent:@"European Rev 1" isDirectory:YES] : documents;
         NSURL* destination = [root URLByAppendingPathComponent:@"Majora.cci"];
-        NSString* failure = nil;
         NSFileManager* files = NSFileManager.defaultManager;
-        if (!european && title != 0x0004000000125500ULL) {
+        if (!failure && !european && title != 0x0004000000125500ULL) {
             failure = @"Choose a decrypted USA Rev 1 or European Rev 1 cartridge.";
-        } else if (![files fileExistsAtPath:destination.path]
+        } else if (!failure && (![files fileExistsAtPath:destination.path]
 #if TARGET_OS_TV
                    || !TVPresentationReady(root)
 #endif
-                   ) {
+                   )) {
 #if TARGET_OS_TV
             const BOOL installed = [files fileExistsAtPath:destination.path];
             failure = PrepareAppleROM(installed ? destination : inputURL, root, documents,
@@ -2057,6 +2116,48 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 
 #endif
     graphicsTab.Rows.push_back(heading("Display"));
+    Menu::Row preset;
+    preset.Key = "Performance preset";
+    preset.Kind = Menu::RowKind::Choice;
+    preset.Choices = {
+        "720p · 30 FPS (Apple TV 4K 1st/2nd gen)",
+        "960p · 60 FPS (Balanced)",
+        "1200p · 60 FPS (Apple TV 4K 3rd gen / iPhone)",
+        "Custom",
+    };
+    preset.Available = [stopped] { return stopped() && !Preference("SoftwareRenderer", 0); };
+    preset.UnavailableReason = "Change the performance preset from startup Settings with Metal via MoltenVK.";
+    preset.Help = "Sets both internal resolution and frame rate together. You can still fine-tune either below.";
+    preset.Read = [] {
+        const int res = std::clamp(Preference("Resolution", DefaultResolutionPreference), 0, MaxInternalResolutionScale - 1);
+        const int fps60 = EuropeanPreview ? 0 : Preference("Native60FPS", 0);
+        if (res == 2 && fps60 == 0) return 0;
+        if (res == 3 && fps60 == (EuropeanPreview ? 0 : 1)) return 1;
+        if (res == 4 && fps60 == (EuropeanPreview ? 0 : 1)) return 2;
+        return 3;
+    };
+    preset.ChoiceAvailable = [](int index) {
+        if (index == 3) return false;
+        if (EuropeanPreview && index > 0) return false;
+        return true;
+    };
+    preset.Write = [self](int index) {
+        if (index == 0) {
+            SavePreference("Resolution", 2);
+            SavePreference("Native60FPS", 0);
+        } else if (index == 1 && !EuropeanPreview) {
+            SavePreference("Resolution", 3);
+            SavePreference("Native60FPS", 1);
+        } else if (index == 2 && !EuropeanPreview) {
+            SavePreference("Resolution", 4);
+            SavePreference("Native60FPS", 1);
+        } else {
+            return Menu::WriteResult{};
+        }
+        if (self.live) UpdateGraphicsOptions();
+        return Menu::WriteResult{};
+    };
+    graphicsTab.Rows.push_back(std::move(preset));
     auto frameRate = PreferenceRow("Native60FPS", "Game frame rate", 0, 0, 1);
     frameRate.Kind = Menu::RowKind::Choice;
     frameRate.Choices = {"30 FPS (original)", "60 FPS"};
@@ -2373,6 +2474,27 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     rom.Available = stopped;
     rom.UnavailableReason = "Choose the ROM from startup Settings.";
     dataTab.Rows.push_back(std::move(rom));
+    dataTab.Rows.push_back(heading("Custom translation pack"));
+    auto translationInfo = info("Translation pack", "");
+    translationInfo.DynamicText = [self] {
+        return MM3D::TranslationPack::ActiveDescription([self translationLoadDir]);
+    };
+    dataTab.Rows.push_back(std::move(translationInfo));
+    auto importTranslation = action("Import translation folder",
+        TARGET_OS_TV ? "Import an extracted RomFS translation folder transferred from your Mac as TranslationPack."
+                     : "Choose an extracted RomFS translation folder (containing romfs/ or message/). Preserves ReMasked’s HUD layouts.",
+        [self] { [self chooseTranslationPack]; });
+    importTranslation.Available = stopped;
+    importTranslation.UnavailableReason = "Import a translation pack from startup Settings.";
+    dataTab.Rows.push_back(std::move(importTranslation));
+    auto removeTranslation = action("Remove translation pack",
+        "Removes the installed custom translation pack and restores the cartridge’s original text.",
+        [self] { [self removeTranslationPack]; });
+    removeTranslation.Available = [self, stopped] {
+        return stopped() && MM3D::TranslationPack::HasActiveFiles([self translationLoadDir]);
+    };
+    removeTranslation.UnavailableReason = "Available from startup Settings when a translation pack is installed.";
+    dataTab.Rows.push_back(std::move(removeTranslation));
 #if !TARGET_OS_TV
     auto import = action("Import saves", "Select save0.bin, save1.bin or save2.bin.", [self] { [self importSaves]; });
     import.Available = stopped;

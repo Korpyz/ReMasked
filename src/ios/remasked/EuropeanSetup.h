@@ -6,6 +6,10 @@
 // Returns the cartridge program ID from the container header, or zero.
 uint64_t CartridgeProgramID(NSURL* input);
 
+// Returns a user-facing diagnostic error string if the cartridge is invalid,
+// encrypted, wrong region, or Rev 0; returns nil if header checks pass.
+NSString* DiagnoseAppleROM(NSURL* input);
+
 // Returns an error message or nil after installing the verified ROM and HUD.
 NSString* PrepareAppleROM(NSURL* input, NSURL* dataRoot, NSURL* inputRoot, NSURL* destination,
                           bool european);

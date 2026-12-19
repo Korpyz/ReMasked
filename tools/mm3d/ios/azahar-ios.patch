@@ -3520,15 +3520,16 @@ diff --git a/src/core/file_sys/ncch_container.cpp b/src/core/file_sys/ncch_conta
 index bf4abb0..12c5e36 100644
 --- a/src/core/file_sys/ncch_container.cpp
 +++ b/src/core/file_sys/ncch_container.cpp
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,8 @@
  #include "core/hw/aes/key.h"
  #include "core/hw/unique_data.h"
  #include "core/loader/loader.h"
 +#include "mm3d/rom_region.h"
++#include "mm3d/translation_pack.h"
  
  namespace FileSys {
  
-@@ -29,9 +30,9 @@ static const int kBlockSize = 0x200; ///< Size of ExeFS blocks (in bytes)
+@@ -29,9 +31,9 @@ static const int kBlockSize = 0x200; ///< Size of ExeFS blocks (in bytes)
  u64 GetModId(u64 program_id) {
      constexpr u64 UPDATE_MASK = 0x0000000e'00000000;
      if ((program_id & 0x000000ff'00000000) == UPDATE_MASK) { // Apply the mods to updates
@@ -3540,6 +3541,22 @@ index bf4abb0..12c5e36 100644
  }
  
  /**
+@@ -670,6 +672,15 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
+     } else {
+         romfs_file = std::move(direct_romfs);
+     }
++    if (!is_proto && use_layered_fs &&
++        GetModId(ncch_header.program_id) == 0x0004000000125500ULL) {
++        const auto load_dir = FileUtil::GetUserPath(FileUtil::UserPath::LoadDir);
++        if (MM3D::TranslationPack::HasActiveFiles(load_dir)) {
++            const auto translation_path =
++                load_dir + std::string(MM3D::TranslationPack::kActiveSubdir);
++            romfs_file = std::make_shared<LayeredFS>(std::move(romfs_file), translation_path, "");
++        }
++    }
+ 
+     return Loader::ResultStatus::Success;
+ }
 diff --git a/src/core/file_sys/savedata_archive.cpp b/src/core/file_sys/savedata_archive.cpp
 index 26060ff..bb56f91 100644
 --- a/src/core/file_sys/savedata_archive.cpp

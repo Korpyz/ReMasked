@@ -51,22 +51,43 @@ NSDictionary* ReadLayouts(NSData* rom, NSDictionary* fingerprint, NSDictionary* 
         return static_cast<const uint8_t*>(rom.bytes) + offset;
     };
     auto word = [&](uint64_t offset) { return Number(read(offset, 4), 4); };
-    Require(std::memcmp(read(0x100, 4), "NCSD", 4) == 0, "Choose a decrypted .3ds or .cci cartridge.");
+    Require(std::memcmp(read(0x100, 4), "NCSD", 4) == 0,
+            "Unsupported game container. Choose a decrypted .3ds or .cci cartridge (not .cia or .zip).");
     const uint64_t base = word(0x120) * 512;
     const uint64_t size = word(0x124) * 512;
+    Require(base >= 512 && size >= 0x400 && base <= rom.length && size <= rom.length - base,
+            "Invalid or truncated cartridge partition.");
     const auto* partition = read(base, size);
-    Require(base >= 512 && size == [fingerprint[@"main_partition_bytes"] unsignedLongLongValue],
-            "The cartridge did not match the supported Rev 1 dump.");
-    Require(std::memcmp(read(base + 0x100, 4), "NCCH", 4) == 0 &&
-            (read(base + 0x18f, 1)[0] & 4), "Choose a decrypted Rev 1 cartridge.");
-    Require(Number(read(base + 0x118, 8), 8) == std::strtoull([fingerprint[@"program_id"] UTF8String], nullptr, 16) &&
-            Number(read(base + 0x20e, 2), 2) == [fingerprint[@"remaster_version"] unsignedIntValue] &&
-            [Hash(partition, size) isEqual:fingerprint[@"main_partition_sha256"]],
-            "The cartridge did not match the supported Rev 1 dump.");
-
+    Require(std::memcmp(read(base + 0x100, 4), "NCCH", 4) == 0,
+            "Invalid game partition (missing NCCH header).");
+    const uint64_t foundId = Number(read(base + 0x118, 8), 8);
+    const uint64_t expectedId = std::strtoull([fingerprint[@"program_id"] UTF8String], nullptr, 16);
+    if (foundId != expectedId) {
+        const char* detected = foundId == 0x0004000000125500ULL ? "Majora's Mask 3D USA"
+            : foundId == 0x0004000000125600ULL ? "Majora's Mask 3D EUR"
+            : foundId == 0x00040000000C5500ULL ? "Majora's Mask 3D JPN"
+            : "a different 3DS title";
+        throw std::runtime_error(std::string("Found ") + detected +
+                                 " — choose a decrypted USA Rev 1 or European Rev 1 cartridge.");
+    }
+    Require((read(base + 0x18f, 1)[0] & 4) != 0,
+            "This dump is still encrypted. Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.");
     const auto fsOffset = word(base + 0x1b0) * 512;
     const auto fsSize = word(base + 0x1b4) * 512;
     Require(fsSize >= 0x1000 && fsOffset <= size && fsSize <= size - fsOffset, "Invalid RomFS.");
+    Require(std::memcmp(partition + fsOffset, "IVFC", 4) == 0,
+            "Partition 0 is still encrypted (RomFS IVFC header is unreadable). Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.");
+    const uint64_t remaster = Number(read(base + 0x20e, 2), 2);
+    const uint64_t expectedRemaster = [fingerprint[@"remaster_version"] unsignedIntValue];
+    if (remaster != expectedRemaster) {
+        if (remaster == 0)
+            throw std::runtime_error("Found base version (Rev 0) — decrypted Rev 1 (1.1) is required.");
+        throw std::runtime_error("Unsupported game revision — decrypted Rev 1 (1.1) is required.");
+    }
+    Require(size == [fingerprint[@"main_partition_bytes"] unsignedLongLongValue],
+            "Unsupported or incomplete cartridge partition size. Use a clean unmodified Rev 1 dump.");
+    Require([Hash(partition, size) isEqual:fingerprint[@"main_partition_sha256"]],
+            "Decrypted cartridge appears modified or corrupted (SHA-256 mismatch). Use a clean unmodified dump.");
     auto rr = [&](uint64_t offset, uint64_t count) {
         Require(offset <= fsSize - 0x1000 && count <= fsSize - 0x1000 - offset, "Invalid RomFS entry.");
         return partition + fsOffset + 0x1000 + offset;
@@ -406,6 +427,56 @@ uint64_t CartridgeProgramID(NSURL* input) {
     const auto* bytes = static_cast<const uint8_t*>(ncch.bytes);
     return ncch.length == 512 && std::memcmp(bytes + 0x100, "NCCH", 4) == 0 && (bytes[0x18f] & 4)
         ? Number(bytes + 0x118, 8) : 0;
+}
+
+NSString* DiagnoseAppleROM(NSURL* input) {
+    NSFileHandle* stream = [NSFileHandle fileHandleForReadingFromURL:input error:nullptr];
+    if (!stream) return @"Could not open the selected cartridge file.";
+    NSData* ncsd = [stream readDataUpToLength:512 error:nullptr];
+    if (ncsd.length != 512 || std::memcmp(static_cast<const uint8_t*>(ncsd.bytes) + 0x100, "NCSD", 4) != 0) {
+        return @"Unsupported game container. Choose a decrypted .3ds or .cci cartridge (not .cia or .zip).";
+    }
+    const auto* header = static_cast<const uint8_t*>(ncsd.bytes);
+    const uint64_t base = Number(header + 0x120, 4) * 512;
+    const uint64_t size = Number(header + 0x124, 4) * 512;
+    if (base < 512 || size < 0x400 || ![stream seekToOffset:base error:nullptr]) {
+        return @"Invalid or truncated cartridge partition.";
+    }
+    NSData* ncch = [stream readDataUpToLength:0x210 error:nullptr];
+    if (ncch.length < 0x210) return @"Invalid or truncated game partition.";
+    const auto* bytes = static_cast<const uint8_t*>(ncch.bytes);
+    if (std::memcmp(bytes + 0x100, "NCCH", 4) != 0) {
+        return @"Invalid game partition (missing NCCH header).";
+    }
+    const uint64_t programId = Number(bytes + 0x118, 8);
+    if (programId != 0x0004000000125500ULL && programId != 0x0004000000125600ULL) {
+        if (programId == 0x00040000000C5500ULL) {
+            return @"Found Majora's Mask 3D Japanese edition — a decrypted USA Rev 1 or European Rev 1 cartridge is required.";
+        }
+        return [NSString stringWithFormat:@"Found Title ID %016llX — a decrypted USA Rev 1 or European Rev 1 Majora's Mask 3D cartridge is required.",
+                static_cast<unsigned long long>(programId)];
+    }
+    if ((bytes[0x18f] & 4) == 0) {
+        return @"This dump is still encrypted. Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.";
+    }
+    const uint64_t romfsOffset = Number(bytes + 0x1b0, 4) * 512;
+    const uint64_t romfsSize = Number(bytes + 0x1b4, 4) * 512;
+    if (romfsOffset >= 0x200 && romfsSize >= 0x1000 && romfsOffset + 4 <= size &&
+        [stream seekToOffset:base + romfsOffset error:nullptr]) {
+        NSData* magic = [stream readDataUpToLength:4 error:nullptr];
+        if (magic.length != 4 || std::memcmp(magic.bytes, "IVFC", 4) != 0) {
+            return @"Partition 0 is still encrypted (RomFS IVFC header is unreadable). Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.";
+        }
+    }
+    const uint64_t remaster = Number(bytes + 0x20e, 2);
+    if (remaster == 0) {
+        return @"Found base version (Rev 0) — decrypted Rev 1 (1.1) is required.";
+    }
+    if (remaster != 2) {
+        return [NSString stringWithFormat:@"Unsupported game revision (found remaster %llu, expected 2 for Rev 1).",
+                static_cast<unsigned long long>(remaster)];
+    }
+    return nil;
 }
 
 NSString* PrepareAppleROM(NSURL* input, NSURL* dataRoot, NSURL* inputRoot, NSURL* destination,
