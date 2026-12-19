@@ -7,7 +7,9 @@
 #include "common/archives.h"
 #include "common/settings.h"
 #ifdef ENABLE_MM3D_GAME_FOLDER
+#include <algorithm>
 #include "mm3d/diagnostics.h"
+#include "mm3d/mouse_look.h"
 #endif
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -98,6 +100,11 @@ void IR_RST::UpdateCallback(std::uintptr_t user_data, s64 cycles_late) {
         // Get current c-stick position and update c-stick direction
         float c_stick_x_f, c_stick_y_f;
         std::tie(c_stick_x_f, c_stick_y_f) = c_stick->GetStatus();
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        const auto [mouse_x_f, mouse_y_f] = MM3D::MouseLook::SampleCStick();
+        c_stick_x_f = std::clamp(c_stick_x_f + mouse_x_f, -1.0f, 1.0f);
+        c_stick_y_f = std::clamp(c_stick_y_f + mouse_y_f, -1.0f, 1.0f);
+#endif
         constexpr int MAX_CSTICK_RADIUS = 0x9C; // Max value for a c-stick radius
         c_stick_x = static_cast<s16>(c_stick_x_f * MAX_CSTICK_RADIUS);
         c_stick_y = static_cast<s16>(c_stick_y_f * MAX_CSTICK_RADIUS);

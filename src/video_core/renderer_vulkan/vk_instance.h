@@ -245,6 +245,10 @@ public:
         return properties.limits.maxTexelBufferElements;
     }
 
+    u32 MaxImageDimension2D() const {
+        return properties.limits.maxImageDimension2D;
+    }
+
     /// Returns true if shaders can declare the ClipDistance attribute
     bool IsShaderClipDistanceSupported() const {
         return features.shaderClipDistance;

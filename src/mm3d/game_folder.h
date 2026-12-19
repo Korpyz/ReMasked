@@ -100,6 +100,40 @@ inline QString Rom() {
 inline QString MissingGameMessage() {
     return QStringLiteral("Select a decrypted USA Rev 1 or European Rev 1 cartridge dump (.3ds or .cci).");
 }
+inline QString DiagnoseCartridge(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return MissingGameMessage();
+    const auto header = file.read(512);
+    if (header.size() != 512 || header.mid(0x100, 4) != "NCSD")
+        return QStringLiteral("Unsupported game container. Choose a decrypted .3ds or .cci cartridge dump (not a .cia or .zip).");
+    const auto word = [&](int at) { return qFromLittleEndian<quint32>(header.constData() + at); };
+    const quint64 base = quint64(word(0x120)) * 512, size = quint64(word(0x124)) * 512;
+    if (base < 512 || size < 0x400 || base + size > quint64(file.size()) || !file.seek(base))
+        return QStringLiteral("Unsupported or incomplete game dump.");
+    const auto ncch = file.read(0x210);
+    if (ncch.size() < 0x210 || ncch.mid(0x100, 4) != "NCCH")
+        return QStringLiteral("Invalid game partition (missing NCCH header).");
+    const quint64 program_id = qFromLittleEndian<quint64>(ncch.constData() + 0x118);
+    if (program_id != RomRegion::USA && program_id != RomRegion::EUR) {
+        if (program_id == 0x00040000000C5500ULL)
+            return QStringLiteral("Found Majora's Mask 3D Japanese edition — a decrypted USA Rev 1 or European Rev 1 cartridge dump is required.");
+        return QStringLiteral("Found Title ID %1 — a decrypted USA Rev 1 or European Rev 1 Majora's Mask 3D cartridge dump is required.")
+            .arg(program_id, 16, 16, QChar('0')).toUpper();
+    }
+    if ((static_cast<unsigned char>(ncch[0x18f]) & 4U) == 0U)
+        return QStringLiteral("This dump is still encrypted. Decrypt it on your 3DS with GodMode9 or a desktop decryptor with 7.x keys.");
+    const auto ncch32 = [&](int at) { return qFromLittleEndian<quint32>(ncch.constData() + at); };
+    const quint64 romfs_off = quint64(ncch32(0x1b0)) * 512;
+    const quint64 romfs_len = quint64(ncch32(0x1b4)) * 512;
+    if (romfs_off >= 0x200 && romfs_len >= 0x1000 && romfs_off + 4 <= size && file.seek(base + romfs_off)) {
+        if (file.read(4) != "IVFC")
+            return QStringLiteral("Partition 0 is still encrypted (RomFS IVFC header is unreadable). Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.");
+    }
+    const quint16 remaster = qFromLittleEndian<quint16>(ncch.constData() + 0x20e);
+    if (remaster == 0)
+        return QStringLiteral("Found base version (Rev 0) — decrypted Rev 1 (1.1) is required.");
+    return {};
+}
 inline std::uint64_t CartridgeTitle(const QString& path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return 0;
@@ -136,15 +170,49 @@ inline QString Validate() {
     const auto word = [&](int at) { return qFromLittleEndian<quint32>(header.constData()+at); };
     const quint64 base=quint64(word(0x120))*512, size=quint64(word(0x124))*512;
     const quint64 expected_size = RomRegion::EuropeanPreview() ? 668647424 : 654643200;
-    if(base<512 || size!=expected_size || base+size>quint64(file.size()) || !file.seek(base))
+    const QString expected_label = RomRegion::EuropeanPreview()
+        ? QStringLiteral("European Rev 1") : QStringLiteral("USA Rev 1");
+    if(base<512 || size<0x400 || base+size>quint64(file.size()) || !file.seek(base))
         return QStringLiteral("Unsupported or incomplete game dump.");
+    const auto ncch = file.read(0x210);
+    if (ncch.size() < 0x210 || ncch.mid(0x100, 4) != "NCCH")
+        return QStringLiteral("Invalid game partition (missing NCCH header).");
+    const auto ncch32 = [&](int at) { return qFromLittleEndian<quint32>(ncch.constData()+at); };
+    const quint64 program_id = qFromLittleEndian<quint64>(ncch.constData()+0x118);
+    const quint64 expected_id = RomRegion::EuropeanPreview() ? 0x0004000000125600ULL : 0x0004000000125500ULL;
+    if (program_id != expected_id) {
+        QString detected = program_id == 0x0004000000125500ULL ? QStringLiteral("Majora's Mask 3D USA")
+            : program_id == 0x0004000000125600ULL ? QStringLiteral("Majora's Mask 3D EUR")
+            : program_id == 0x00040000000C5500ULL ? QStringLiteral("Majora's Mask 3D JPN")
+            : QStringLiteral("Title ID %1").arg(program_id, 16, 16, QChar('0')).toUpper();
+        return QStringLiteral("Found %1 — a decrypted %2 cartridge dump is required.").arg(detected, expected_label);
+    }
+    if ((static_cast<unsigned char>(ncch[0x18f]) & 4U) == 0U)
+        return QStringLiteral("This dump is still encrypted. Decrypt it on your 3DS with GodMode9 or a desktop decryptor with 7.x keys.");
+    const quint64 romfs_off = quint64(ncch32(0x1b0)) * 512;
+    const quint64 romfs_len = quint64(ncch32(0x1b4)) * 512;
+    if (romfs_off >= 0x200 && romfs_len >= 0x1000 && romfs_off + 4 <= size && file.seek(base + romfs_off)) {
+        if (file.read(4) != "IVFC")
+            return QStringLiteral("Partition 0 is still encrypted (RomFS IVFC header is unreadable). Decrypt it on your 3DS with GodMode9 or a desktop 7.x decryptor.");
+    }
+    const quint16 remaster = qFromLittleEndian<quint16>(ncch.constData()+0x20e);
+    constexpr quint16 expected_remaster = 2;
+    if (remaster != expected_remaster) {
+        if (remaster == 0)
+            return QStringLiteral("Found %1 base version (Rev 0) — decrypted %1 (1.1) is required.").arg(expected_label);
+        return QStringLiteral("Unsupported game revision (found remaster %1, expected %2 for %3).")
+            .arg(remaster).arg(expected_remaster).arg(expected_label);
+    }
+    if (size != expected_size || !file.seek(base))
+        return QStringLiteral("Unsupported or incomplete %1 dump.").arg(expected_label);
     QCryptographicHash hash(QCryptographicHash::Sha256);
     for (quint64 remaining=size; remaining;) {
         const auto bytes=file.read(qint64(qMin<quint64>(remaining,1024*1024)));
         if(bytes.isEmpty()) return QStringLiteral("Could not read the game.");
         hash.addData(bytes); remaining-=bytes.size();
     }
-    if(hash.result().toHex()!=ExpectedHash()) return MissingGameMessage();
+    if(hash.result().toHex()!=ExpectedHash())
+        return QStringLiteral("Decrypted %1 dump appears modified or corrupted (SHA-256 mismatch). Use a clean, unmodified decrypted dump.").arg(expected_label);
     return ValidateSetup(User());
 }
 }

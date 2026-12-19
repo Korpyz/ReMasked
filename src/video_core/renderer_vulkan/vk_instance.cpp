@@ -16,6 +16,9 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "mm3d/memory_policy.h"
+#endif
 
 namespace Vulkan {
 
@@ -668,13 +671,16 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
-    const VmaAllocatorCreateInfo allocator_info = {
+    VmaAllocatorCreateInfo allocator_info = {
         .physicalDevice = physical_device,
         .device = GetDevice(),
         .pVulkanFunctions = &functions,
         .instance = GetInstance(),
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
+#ifdef ENABLE_MM3D_PRESENTATION
+    allocator_info.preferredLargeHeapBlockSize = MM3D::MemoryPolicy::VmaLargeHeapBlockBytes();
+#endif
 
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
     if (result != VK_SUCCESS) {

@@ -338,11 +338,16 @@ bool Settings::Load(const QString& path) {
     controller_neutral_item_prompts = object.value("controller_neutral_item_prompts").toBool(true);
     fix_bloom = object.value("fix_bloom").toBool(true);
     disable_fog = object.value("disable_fog").toBool(false);
+    low_ram_mode = object.value("low_ram_mode").toBool(false);
 #ifdef ENABLE_MM3D_GAME_FOLDER
     desktop_motion_source = std::clamp(object.value("desktop_motion_source").toInt(0), 0, 2);
     desktop_gyro_sensitivity = std::clamp(float(object.value("desktop_gyro_sensitivity").toDouble(1)), .25f, 4.f);
     desktop_invert_aim_x = object.value("desktop_invert_aim_x").toBool();
     desktop_invert_aim_y = object.value("desktop_invert_aim_y").toBool();
+    mouse_look_enabled = object.value("mouse_look_enabled").toBool(false);
+    mouse_look_sensitivity = std::clamp(float(object.value("mouse_look_sensitivity").toDouble(1)), .25f, 4.f);
+    mouse_look_invert_x = object.value("mouse_look_invert_x").toBool(false);
+    mouse_look_invert_y = object.value("mouse_look_invert_y").toBool(false);
 #endif
     native_120fps = object.value("native_120fps").toBool(false);
     interpolation_60fps = object.value("interpolation_60fps").toBool(true);
@@ -441,8 +446,10 @@ bool Settings::Save(const QString& path) const {
 #ifdef ENABLE_MM3D_GAME_FOLDER
         {"desktop_motion_source",desktop_motion_source},{"desktop_gyro_sensitivity",desktop_gyro_sensitivity},
         {"desktop_invert_aim_x",desktop_invert_aim_x},{"desktop_invert_aim_y",desktop_invert_aim_y},
+        {"mouse_look_enabled",mouse_look_enabled},{"mouse_look_sensitivity",mouse_look_sensitivity},
+        {"mouse_look_invert_x",mouse_look_invert_x},{"mouse_look_invert_y",mouse_look_invert_y},
 #endif
-        {"walk_speed",walk_speed},{"climb_speed",climb_speed},{"swim_speed",swim_speed}, {"single_screen_text", single_screen_text}, {"controller_neutral_item_prompts", controller_neutral_item_prompts}, {"fix_bloom", fix_bloom}, {"disable_fog", disable_fog}, {"native_120fps", native_120fps}, {"interpolation_60fps", interpolation_60fps}, {"red_potion_hearts", red_potion_hearts}, {"blue_potion_hearts", blue_potion_hearts}, {"bottled_fairy_hearts", bottled_fairy_hearts}, {"widescreen", widescreen}, {"camera_zoom_out", camera_zoom_out}, {"game_camera_fov", game_camera_fov}, {"cutscene_camera_fov", cutscene_camera_fov}, {"camera_distance",camera_distance}, {"pak_link_model",pak_link_model}, {"twilight_link_model",twilight_link_model}, {"twilight_link_master_sword",twilight_link_master_sword}, {"adult_link_model",adult_link_model}, {"dark_link_model",dark_link_model}, {"adult_link_tunic_color",adult_link_tunic_color}, {"adult_link_master_sword",adult_link_master_sword}, {"restoration_hud_scale", restoration_hud_scale}, {"minigame_hud_x",minigame_hud.x},{"minigame_hud_y",minigame_hud.y},{"minigame_hud_scale",minigame_hud.scale},{"magic_shadow_enabled",magic_border.shadow_enabled},{"magic_shadow_size",magic_border.shadow_size},{"magic_shadow_opacity",magic_border.shadow_opacity},{"magic_border_enabled",magic_border.enabled},{"magic_border_thickness",magic_border.thickness},{"magic_border_r",magic_border.color[0]},{"magic_border_g",magic_border.color[1]},{"magic_border_b",magic_border.color[2]}, {"magic_bar_y", magic_bar_y}, {"magic_bar_height", magic_bar_height}, {"dpad_y", dpad_y},
+        {"walk_speed",walk_speed},{"climb_speed",climb_speed},{"swim_speed",swim_speed}, {"single_screen_text", single_screen_text}, {"controller_neutral_item_prompts", controller_neutral_item_prompts}, {"fix_bloom", fix_bloom}, {"disable_fog", disable_fog}, {"low_ram_mode", low_ram_mode}, {"native_120fps", native_120fps}, {"interpolation_60fps", interpolation_60fps}, {"red_potion_hearts", red_potion_hearts}, {"blue_potion_hearts", blue_potion_hearts}, {"bottled_fairy_hearts", bottled_fairy_hearts}, {"widescreen", widescreen}, {"camera_zoom_out", camera_zoom_out}, {"game_camera_fov", game_camera_fov}, {"cutscene_camera_fov", cutscene_camera_fov}, {"camera_distance",camera_distance}, {"pak_link_model",pak_link_model}, {"twilight_link_model",twilight_link_model}, {"twilight_link_master_sword",twilight_link_master_sword}, {"adult_link_model",adult_link_model}, {"dark_link_model",dark_link_model}, {"adult_link_tunic_color",adult_link_tunic_color}, {"adult_link_master_sword",adult_link_master_sword}, {"restoration_hud_scale", restoration_hud_scale}, {"minigame_hud_x",minigame_hud.x},{"minigame_hud_y",minigame_hud.y},{"minigame_hud_scale",minigame_hud.scale},{"magic_shadow_enabled",magic_border.shadow_enabled},{"magic_shadow_size",magic_border.shadow_size},{"magic_shadow_opacity",magic_border.shadow_opacity},{"magic_border_enabled",magic_border.enabled},{"magic_border_thickness",magic_border.thickness},{"magic_border_r",magic_border.color[0]},{"magic_border_g",magic_border.color[1]},{"magic_border_b",magic_border.color[2]}, {"magic_bar_y", magic_bar_y}, {"magic_bar_height", magic_bar_height}, {"dpad_y", dpad_y},
         {"minimap", minimap}, {"minimap_scale", minimap_scale}, {"minimap_opacity", minimap_opacity},
         {"minimap_right_margin", minimap_right_margin}, {"minimap_bottom_margin", minimap_bottom_margin}};
     for(const auto& f:SubmenuHeader::Fields) object.insert(f.key,submenu_header.*f.member);

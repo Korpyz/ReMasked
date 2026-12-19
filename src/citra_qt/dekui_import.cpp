@@ -40,6 +40,7 @@
 #include "mm3d/controller_autoconfig.h"
 #include "mm3d/game_folder.h"
 #include "mm3d/player_settings.h"
+#include "mm3d/translation_pack.h"
 #include "video_core/rasterizer_cache/texture_codec.h"
 
 namespace MM3D::DesktopImport {
@@ -231,6 +232,7 @@ void ApplyPendingSettings() {
         Write(path, QJsonDocument(prefs).toJson());
     }
     SyncTextureSource();
+    SyncTranslationStatus();
 }
 void SyncTextureSource() {
     const auto root = GameFolder::Root();
@@ -273,6 +275,53 @@ void ChooseTextures(QWidget* parent, bool clear) {
     prefs.insert(QStringLiteral("textures"), folder);
     Write(path, QJsonDocument(prefs).toJson());
     SyncTextureSource();
+}
+void SyncTranslationStatus() {
+    const std::filesystem::path load_dir =
+        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    const std::string status = MM3D::TranslationPack::ActiveDescription(load_dir);
+    std::scoped_lock lock{AndroidMenu::mutex};
+    AndroidMenu::state.translation = status;
+}
+QString TranslationStatus() {
+    const std::filesystem::path load_dir =
+        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    return QString::fromStdString(MM3D::TranslationPack::ActiveDescription(load_dir));
+}
+bool ChooseTranslation(QWidget* parent, bool clear) {
+    const std::filesystem::path load_dir =
+        std::filesystem::path((GameFolder::Root() + QStringLiteral("/user/load")).toStdString());
+    if (clear) {
+        const bool ok = MM3D::TranslationPack::RemoveActive(load_dir);
+        SyncTranslationStatus();
+        if (!ok) {
+            QMessageBox::warning(parent, QStringLiteral("Custom translation pack"),
+                                 QStringLiteral("Could not remove the installed translation pack."));
+            return false;
+        }
+        return true;
+    }
+    const auto folder = QFileDialog::getExistingDirectory(
+        parent, QStringLiteral("Choose extracted fan translation folder (containing romfs/ or message/)"));
+    if (folder.isEmpty())
+        return false;
+    const auto result = MM3D::TranslationPack::InstallFromDirectory(
+        std::filesystem::path(folder.toStdString()), load_dir);
+    SyncTranslationStatus();
+    if (!result.ok) {
+        QMessageBox::warning(parent, QStringLiteral("Custom translation pack"),
+                             QString::fromUtf8(result.error.c_str()));
+        return false;
+    }
+    QString info = QStringLiteral("Installed %1 (%2 files). Restart the game to use the new translation.")
+                       .arg(QString::fromStdString(result.pack_name))
+                       .arg(result.copied_files);
+    if (result.skipped_protected > 0) {
+        info += QStringLiteral("\n\n%1 ReMasked single-screen HUD layout file(s) were preserved automatically.")
+                    .arg(result.skipped_protected);
+    }
+    QMessageBox::information(parent, QStringLiteral("Custom translation pack"), info);
+    return true;
 }
 QString PictographBinding() {
     QSettings ini(NativeSettingsPath(), QSettings::IniFormat);

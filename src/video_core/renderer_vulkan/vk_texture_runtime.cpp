@@ -1,5 +1,6 @@
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/interpolation_performance.h"
+#include "mm3d/memory_policy.h"
 #endif
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
@@ -204,7 +205,7 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
         .usage = usage,
     };
 
-    const VmaAllocationCreateInfo alloc_info = {
+    VmaAllocationCreateInfo alloc_info = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
@@ -218,6 +219,13 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
 
     VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                      &unsafe_image, &allocation, nullptr);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) [[unlikely]] {
+        // VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT is a soft advisory limit on mobile drivers;
+        // retry once without the budget flag before aborting.
+        alloc_info.flags = 0;
+        result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
+                                &unsafe_image, &allocation, nullptr);
+    }
     if (result != VK_SUCCESS) [[unlikely]] {
         LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
         UNREACHABLE();
@@ -289,7 +297,12 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
                                u32 num_swapchain_images_)
     : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
       blit_helper{instance, scheduler, renderpass_cache, update_queue},
-      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UPLOAD_BUFFER_SIZE,
+      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc,
+#ifdef ENABLE_MM3D_PRESENTATION
+                    MM3D::MemoryPolicy::UploadBufferBytes(),
+#else
+                    UPLOAD_BUFFER_SIZE,
+#endif
                     BufferType::Upload},
       download_buffer{instance, scheduler,
                       vk::BufferUsageFlagBits::eTransferDst |

@@ -6,7 +6,9 @@
 #include "common/alignment.h"
 #include "common/settings.h"
 #ifdef ENABLE_MM3D_GAME_FOLDER
+#include <algorithm>
 #include "mm3d/diagnostics.h"
+#include "mm3d/mouse_look.h"
 #endif
 #include "core/core_timing.h"
 #include "core/hle/service/hid/hid.h"
@@ -265,6 +267,11 @@ void ExtraHID::SendHIDStatus() {
     } else {
         float x, y;
         std::tie(x, y) = c_stick->GetStatus();
+#ifdef ENABLE_MM3D_GAME_FOLDER
+        const auto [mouse_x_f, mouse_y_f] = MM3D::MouseLook::SampleCStick();
+        x = std::clamp(x + mouse_x_f, -1.0f, 1.0f);
+        y = std::clamp(y + mouse_y_f, -1.0f, 1.0f);
+#endif
 
         response.c_stick.header.Assign(static_cast<u8>(ResponseID::PollHID));
         response.c_stick.c_stick_x.Assign(static_cast<u32>(C_STICK_CENTER + C_STICK_RADIUS * x));

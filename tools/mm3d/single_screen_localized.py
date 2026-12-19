@@ -13,7 +13,7 @@ def build(source):
     results = {}
     for language, archive, array in [('french', 'usf', 'FrenchReplacements'),
                                       ('spanish', 'uss', 'SpanishReplacements')]:
-        spec = json.loads((ROOT/f'resources/mm3d/text/single-screen-{language}.json').read_text())
+        spec = json.loads((ROOT/f'resources/mm3d/text/single-screen-{language}.json').read_text(encoding='utf-8'))
         rows = compile_messages((source/f'{archive}.gmsg').read_bytes(), spec)
         for mid, _, _, data, tokens, _ in rows:
             assert decode(data) == tokens

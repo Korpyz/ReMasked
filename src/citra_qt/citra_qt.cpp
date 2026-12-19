@@ -5,6 +5,7 @@
 #include "mm3d/android_menu.h"
 #include "mm3d/game_setup.h"
 #include "mm3d/controller_autoconfig.h"
+#include "mm3d/mouse_look.h"
 #endif
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/player_settings.h"
@@ -1354,6 +1355,10 @@ void GMainWindow::ConnectWidgetEvents() {
         (void)controller_ticks;
 #endif
 #ifdef ENABLE_MM3D_GAME_FOLDER
+        if (render_window && MM3D::MouseLook::captured.load(std::memory_order_relaxed) &&
+            (MM3D::overlay_visible.load() || !MM3D::MouseLook::enabled.load(std::memory_order_relaxed))) {
+            render_window->ReleaseMouseLook();
+        }
         MM3D::DesktopFrontend::RuntimeInput();
         const int menu_action=MM3D::AndroidMenu::pending.exchange(0);
         if(menu_action && !QApplication::activeModalWidget()) {
@@ -1377,6 +1382,8 @@ void GMainWindow::ConnectWidgetEvents() {
             } else if(action==MM3D::AndroidMenu::Textures||action==MM3D::AndroidMenu::ClearTextures){
                 try{MM3D::DesktopImport::ChooseTextures(this,action==MM3D::AndroidMenu::ClearTextures);}
                 catch(const std::exception& error){QMessageBox::warning(this,tr("Textures"),QString::fromUtf8(error.what()));}
+            } else if(action==MM3D::AndroidMenu::ImportTranslation||action==MM3D::AndroidMenu::ClearTranslation){
+                MM3D::DesktopImport::ChooseTranslation(this,action==MM3D::AndroidMenu::ClearTranslation);
             }
             render_window->setFocus();
         }
@@ -4250,6 +4257,11 @@ void GMainWindow::HideMouseCursor() {
 }
 
 void GMainWindow::ShowMouseCursor() {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    if (MM3D::MouseLook::captured.load(std::memory_order_relaxed)) {
+        return;
+    }
+#endif
     unsetCursor();
     render_window->unsetCursor();
     secondary_window->unsetCursor();

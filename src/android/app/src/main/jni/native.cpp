@@ -3,6 +3,7 @@
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/simple_cheats.h"
 #include "mm3d/high_refresh.h"
+#include "mm3d/memory_policy.h"
 #endif
 // Copyright 2019-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
@@ -1060,6 +1061,12 @@ jstring Java_org_citra_citra_1emu_NativeLibrary_getRecommendedExtension(
 void Java_org_citra_citra_1emu_NativeLibrary_requestHighRefresh(JNIEnv*, jclass, jboolean enabled) {
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::RequestHighRefresh(enabled == JNI_TRUE);
+#endif
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_requestLowRamMode(JNIEnv*, jclass, jboolean enabled) {
+#ifdef ENABLE_MM3D_PRESENTATION
+    MM3D::MemoryPolicy::SetLowRamMode(enabled == JNI_TRUE);
 #endif
 }
 

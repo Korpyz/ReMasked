@@ -42,6 +42,7 @@
 #include <chrono>
 #include "mm3d/widescreen.h"
 #include "mm3d/widescreen_probe.h"
+#include "mm3d/memory_policy.h"
 #endif
 
 namespace Vulkan {
@@ -93,7 +94,13 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
       runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
-      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, BUFFER_USAGE,
+#ifdef ENABLE_MM3D_PRESENTATION
+                    MM3D::MemoryPolicy::StreamBufferBytes()
+#else
+                    STREAM_BUFFER_SIZE
+#endif
+      },
       uniform_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
                      UNIFORM_BUFFER_SIZE},
       texture_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
@@ -3143,7 +3150,7 @@ void RasterizerVulkan::ResetPause() {
     MM3D::PauseCapture::captured_scale=0;MM3D::PauseCapture::bound_textures=0;
 }
 void RasterizerVulkan::CapturePause(u32 address,unsigned eye) {
-    if(eye>1)return;
+    if(eye>1||!MM3D::PauseCapture::enabled.load()||MM3D::MemoryPolicy::LowRamMode())return;
     if(eye==0) {
         ResetPause();
         // Retire the previous frozen images only after all queued draws finish.
@@ -3156,7 +3163,9 @@ void RasterizerVulkan::CapturePause(u32 address,unsigned eye) {
     if(!id)return;
     Surface& source=res_cache.GetSurface(id);
     const auto scale=source.GetResScale();
-    if(scale<=1||source.IsCustom()||rect.GetWidth()!=240*scale||rect.GetHeight()!=400*scale)return;
+    const u32 max_dim = instance.MaxImageDimension2D();
+    if(scale<=1||source.IsCustom()||rect.GetWidth()!=240*scale||rect.GetHeight()!=400*scale||
+       240*scale>max_dim||400*scale>max_dim)return;
     params.addr=0;params.res_scale=scale;params.UpdateParams();
     auto image=std::make_unique<Surface>(runtime,params);
     const VideoCore::TextureCopy copy{

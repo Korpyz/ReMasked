@@ -11,6 +11,7 @@
 #include "mm3d/dpad_cross_atlas.h"
 #include "mm3d/tunic_color.h"
 #include "mm3d/sword_icon.h"
+#include "mm3d/memory_policy.h"
 #endif
 
 namespace VideoCore {
@@ -105,6 +106,9 @@ void CustomTexture::LoadPNG(std::span<const u8> input, bool flip_png) {
         for(const auto hash:hashes)if(MM3D::SwordIcon::Texture(hash)) {
             MM3D::SwordIcon::Apply(hash,data,width,height,!flip_png);break;
         }
+    if (const u32 max_dim = MM3D::MemoryPolicy::MaxCustomTextureDimension(); max_dim > 0) {
+        MM3D::MemoryPolicy::DownscaleRgba8ToMaxDimension(data, width, height, max_dim);
+    }
 #endif
 }
 

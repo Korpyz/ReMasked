@@ -1,5 +1,6 @@
 #ifdef ENABLE_MM3D_GAME_FOLDER
 #include "mm3d/desktop_motion.h"
+#include "mm3d/mouse_look.h"
 #endif
 #include "mm3d/tunic_color.h"
 // Copyright 2026 MM3D presentation contributors
@@ -54,6 +55,7 @@
 #include "mm3d/texture_picker.h"
 #include "mm3d/overlay.h"
 #include "mm3d/bloom_sampling.h"
+#include "mm3d/memory_policy.h"
 #include "mm3d/fog.h"
 #include "mm3d/bottle_healing.h"
 #include "mm3d/player_settings.h"
@@ -126,6 +128,8 @@ void ApplyPresentationSettings(const Settings& settings) {
 #ifdef ENABLE_MM3D_GAME_FOLDER
     DesktopMotion::Apply(settings.desktop_motion_source, settings.desktop_gyro_sensitivity,
                          settings.desktop_invert_aim_x, settings.desktop_invert_aim_y);
+    MouseLook::Apply(settings.mouse_look_enabled, settings.mouse_look_sensitivity,
+                     settings.mouse_look_invert_x, settings.mouse_look_invert_y);
 #endif
     ApplyFrameInterpolation(settings.interpolation_60fps, settings.interpolation_cpu_vertices);
     HudAdjustments::Apply(settings.player_hud);
@@ -144,6 +148,7 @@ void ApplyPresentationSettings(const Settings& settings) {
     SingleScreenText::neutral_enabled.store(settings.controller_neutral_item_prompts);
     BloomSampling::enabled.store(settings.fix_bloom);
     Fog::disabled.store(settings.disable_fog);
+    MemoryPolicy::SetLowRamMode(settings.low_ram_mode);
     ClassicSaving::enabled.store(settings.classic_saving);
     ClassicDoubleTime::enabled.store(settings.classic_double_time);
     OwlSword::enabled.store(settings.sword_activate_owls);
@@ -167,6 +172,7 @@ void ApplyPresentationSettings(const Settings& settings) {
     DeathPenalties::advance_six_hours.store(settings.advance_six_hours_on_death);
     FastTime::enabled.store(settings.fast_time);
     InventoryMenu::Apply(settings.inventory_menu);
+    PauseCapture::enabled.store(MemoryPolicy::AllowHighResPause(settings.inventory_menu.high_res_pause));
     NativeNotebook::Apply(settings.notebook_live);
     NativeFileSelect::Apply(settings.file_select);
     OcarinaPrompt::Apply(settings.ocarina_prompt);
@@ -883,6 +889,19 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                                      s.desktop_invert_aim_x, s.desktop_invert_aim_y);
                 state.status = s.Save(state.directory+"presentation.json") ? "Motion settings saved" : "Could not save motion settings";
             }
+            ImGui::Spacing();
+            bool mouse_changed = AndroidMenuStyle::Checkbox("Mouse look (camera & aiming)", &s.mouse_look_enabled);
+            if (s.mouse_look_enabled) {
+                mouse_changed |= ImGui::SliderFloat("Mouse sensitivity", &s.mouse_look_sensitivity, .25f, 4.f, "%.2fx");
+                mouse_changed |= AndroidMenuStyle::Checkbox("Invert mouse X", &s.mouse_look_invert_x);
+                mouse_changed |= AndroidMenuStyle::Checkbox("Invert mouse Y", &s.mouse_look_invert_y);
+                ImGui::TextWrapped("Click inside the game window to lock the cursor for camera and first-person aiming. Press Esc or F1 to release the cursor.");
+            }
+            if (mouse_changed) {
+                MouseLook::Apply(s.mouse_look_enabled, s.mouse_look_sensitivity,
+                                 s.mouse_look_invert_x, s.mouse_look_invert_y);
+                state.status = s.Save(state.directory+"presentation.json") ? "Mouse look settings saved" : "Could not save mouse look settings";
+            }
         };
 #endif
         const auto interpolation_control=[&]() {
@@ -1573,10 +1592,21 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
 #endif
                 end_page();
             }
-#if defined(ENABLE_MM3D_GAME_FOLDER) && defined(__APPLE__)
+#ifdef ENABLE_MM3D_GAME_FOLDER
             if(begin_page("Data")) {
+#ifdef __APPLE__
                 if(ImGui::Button("iCloud Drive settings"))AndroidMenu::Request(AndroidMenu::CloudSaves);
                 ImGui::TextWrapped("Save sync runs when the game has stopped.");
+                ImGui::SeparatorText("Custom translation pack");
+#endif
+                const auto data_state = AndroidMenu::Snapshot();
+                ImGui::TextWrapped("%s", data_state.translation.empty()
+                    ? "No custom translation pack installed." : data_state.translation.c_str());
+                if(ImGui::Button("Import translation folder..."))
+                    AndroidMenu::Request(AndroidMenu::ImportTranslation);
+                if(ImGui::Button("Remove translation pack"))
+                    AndroidMenu::Request(AndroidMenu::ClearTranslation);
+                ImGui::TextWrapped("Imports RomFS fan translations (e.g. message/ and font/ files) into a dedicated layer that preserves ReMasked's single-screen HUD layouts. Restart the game to apply changes.");
                 end_page();
             }
 #endif

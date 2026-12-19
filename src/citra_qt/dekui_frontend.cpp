@@ -242,6 +242,11 @@ void SetPreference(const QString& key, const QString& value) {
 // The emulator and Settings objects bind their user tree at startup.
 bool SelectCartridge(QWidget* parent, const QString& file) {
     if (file.isEmpty()) return false;
+    const auto diagnosis = GameFolder::DiagnoseCartridge(file);
+    if (!diagnosis.isEmpty()) {
+        QMessageBox::warning(parent, QStringLiteral("Choose ROM"), diagnosis);
+        return false;
+    }
     const auto title = GameFolder::CartridgeTitle(file);
     if (title != RomRegion::USA && title != RomRegion::EUR) {
         QMessageBox::warning(parent, QStringLiteral("Choose ROM"), GameFolder::MissingGameMessage());
@@ -1073,35 +1078,45 @@ class SettingsDialog final : public QDialog {
             Note(box,
                  QStringLiteral(
                      "Settings save as you change them and are shared with the in-game menu."));
-#ifdef Q_OS_MACOS
-        } else if (page == QStringLiteral("Data") && RomRegion::EuropeanPreview()) {
-            Note(box, QStringLiteral("EUR preview saves are stored locally in a separate folder."));
         } else if (page == QStringLiteral("Data")) {
-            auto* drive = new QCheckBox(QStringLiteral("Sync saves with iCloud Drive"));
-            drive->setChecked(Read(PrefsPath()).value(QStringLiteral("icloud_sync_saves")).toBool());
-            box->addWidget(drive);
-            auto* sync = Button(box, QStringLiteral("Sync saves now"), [this] { SyncCloudSaves(this, true); });
-            sync->setEnabled(!running && drive->isChecked());
-            connect(drive, &QCheckBox::toggled, this, [this, sync](bool enabled) {
-                auto prefs = Read(PrefsPath());
-                prefs.insert(QStringLiteral("icloud_sync_saves"), enabled);
-                try {
-                    Write(PrefsPath(), prefs);
-                    sync->setEnabled(!running && enabled);
-                } catch (const std::exception& error) {
-                    QMessageBox::warning(this, QStringLiteral("iCloud Drive"), QString::fromUtf8(error.what()));
-                }
-            });
-            Button(box, QStringLiteral("Open ReMasked in iCloud Drive"), [this] {
-                const auto folder = DesktopCloud::DriveFolder();
-                if (folder.isEmpty() ||
-                    !QDesktopServices::openUrl(QUrl::fromLocalFile(folder))) {
-                    QMessageBox::information(this, QStringLiteral("iCloud Drive"),
-                        QStringLiteral("Enable iCloud Drive on this Mac and use the same Apple Account as your iPhone."));
-                }
-            });
-            Note(box, QStringLiteral("Uses the same folder as ReMasked on iPhone. Saves sync when you start or quit a game. Gameplay uses local copies."));
+#ifdef Q_OS_MACOS
+            if (RomRegion::EuropeanPreview()) {
+                Note(box, QStringLiteral("EUR preview saves are stored locally in a separate folder."));
+            } else {
+                auto* drive = new QCheckBox(QStringLiteral("Sync saves with iCloud Drive"));
+                drive->setChecked(Read(PrefsPath()).value(QStringLiteral("icloud_sync_saves")).toBool());
+                box->addWidget(drive);
+                auto* sync = Button(box, QStringLiteral("Sync saves now"), [this] { SyncCloudSaves(this, true); });
+                sync->setEnabled(!running && drive->isChecked());
+                connect(drive, &QCheckBox::toggled, this, [this, sync](bool enabled) {
+                    auto prefs = Read(PrefsPath());
+                    prefs.insert(QStringLiteral("icloud_sync_saves"), enabled);
+                    try {
+                        Write(PrefsPath(), prefs);
+                        sync->setEnabled(!running && enabled);
+                    } catch (const std::exception& error) {
+                        QMessageBox::warning(this, QStringLiteral("iCloud Drive"), QString::fromUtf8(error.what()));
+                    }
+                });
+                Button(box, QStringLiteral("Open ReMasked in iCloud Drive"), [this] {
+                    const auto folder = DesktopCloud::DriveFolder();
+                    if (folder.isEmpty() ||
+                        !QDesktopServices::openUrl(QUrl::fromLocalFile(folder))) {
+                        QMessageBox::information(this, QStringLiteral("iCloud Drive"),
+                            QStringLiteral("Enable iCloud Drive on this Mac and use the same Apple Account as your iPhone."));
+                    }
+                });
+                Note(box, QStringLiteral("Uses the same folder as ReMasked on iPhone. Saves sync when you start or quit a game. Gameplay uses local copies."));
+            }
 #endif
+            Note(box, QStringLiteral("Custom translation pack: ") + DesktopImport::TranslationStatus());
+            Button(box, QStringLiteral("Import translation folder…"), [this] {
+                if (DesktopImport::ChooseTranslation(this, false)) Render();
+            })->setEnabled(!running);
+            Button(box, QStringLiteral("Remove translation pack"), [this] {
+                if (DesktopImport::ChooseTranslation(this, true)) Render();
+            })->setEnabled(!running);
+            Note(box, QStringLiteral("Imports RomFS fan translations (e.g. message/ or font/ folders) while automatically preserving ReMasked’s single-screen HUD layouts and surviving app updates."));
         } else if (page == QStringLiteral("Graphics"))
             Graphics();
         else if (page == QStringLiteral("HUD"))
@@ -1140,6 +1155,11 @@ class SettingsDialog final : public QDialog {
             Number(QStringLiteral("Gyro sensitivity (×)"), QStringLiteral("desktop_gyro_sensitivity"), 1, .25, 4, .05);
             Bool(QStringLiteral("Invert gyro aim X"), QStringLiteral("desktop_invert_aim_x"));
             Bool(QStringLiteral("Invert gyro aim Y"), QStringLiteral("desktop_invert_aim_y"));
+            Bool(QStringLiteral("Mouse look (camera & aiming)"), QStringLiteral("mouse_look_enabled"));
+            Number(QStringLiteral("Mouse sensitivity (×)"), QStringLiteral("mouse_look_sensitivity"), 1, .25, 4, .05);
+            Bool(QStringLiteral("Invert mouse X"), QStringLiteral("mouse_look_invert_x"));
+            Bool(QStringLiteral("Invert mouse Y"), QStringLiteral("mouse_look_invert_y"));
+            Note(box, QStringLiteral("When Mouse look is enabled, click inside the game window to lock the cursor for camera orbit and first-person aiming. Press Esc or F1 to release it."));
 #endif
             DesktopImport::BindingControls(box, this);
         } else if (page == QStringLiteral("Audio")) {
@@ -1246,9 +1266,7 @@ public:
                  QStringLiteral("Graphics"), QStringLiteral("Audio"), QStringLiteral("HUD"),
                  QStringLiteral("Difficulty"), QStringLiteral("Restoration Fixes"),
                  QStringLiteral("Quality of life"), QStringLiteral("Models"), QStringLiteral("About"),
-#ifdef Q_OS_MACOS
                  QStringLiteral("Data"),
-#endif
                  QStringLiteral("Cheats")})
             rail->addItem(name);
         body->addWidget(rail, 1);

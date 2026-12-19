@@ -30,6 +30,9 @@
 #include "mm3d/game_language.h"
 #include "core/hle/service/cfg/cfg.h"
 #endif
+#ifdef ENABLE_MM3D_GAME_FOLDER
+#include "mm3d/mouse_look.h"
+#endif
 #include "input_common/motion_emu.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/gpu.h"
@@ -480,7 +483,23 @@ GRenderWindow::GRenderWindow(QWidget* parent_, EmuThread* emu_thread_, Core::Sys
     connect(this, &GRenderWindow::FirstFrameDisplayed, parent, &GMainWindow::OnLoadComplete);
 }
 
-GRenderWindow::~GRenderWindow() = default;
+GRenderWindow::~GRenderWindow() {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    ReleaseMouseLook();
+#endif
+}
+
+#ifdef ENABLE_MM3D_GAME_FOLDER
+void GRenderWindow::ReleaseMouseLook() {
+    if (MM3D::MouseLook::captured.load(std::memory_order_relaxed)) {
+        MM3D::MouseLook::SetCaptured(false);
+        unsetCursor();
+        if (child_widget) {
+            child_widget->unsetCursor();
+        }
+    }
+}
+#endif
 
 void GRenderWindow::MakeCurrent() {
     main_context->MakeCurrent();
@@ -547,11 +566,22 @@ std::pair<u32, u32> GRenderWindow::ScaleTouch(const QPointF pos) const {
 }
 
 void GRenderWindow::closeEvent(QCloseEvent* event) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    ReleaseMouseLook();
+#endif
     emit Closed();
     QWidget::closeEvent(event);
 }
 
 void GRenderWindow::keyPressEvent(QKeyEvent* event) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    if (!is_secondary && event->key() == Qt::Key_Escape &&
+        MM3D::MouseLook::captured.load(std::memory_order_relaxed)) {
+        ReleaseMouseLook();
+        event->accept();
+        return;
+    }
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
     if (!is_secondary && (event->key() == Qt::Key_F1
 #ifndef ENABLE_MM3D_GAME_FOLDER
@@ -559,6 +589,9 @@ void GRenderWindow::keyPressEvent(QKeyEvent* event) {
 #endif
         ) && MM3D::presentation_available.load()) {
         if (!event->isAutoRepeat()) {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+            ReleaseMouseLook();
+#endif
             MM3D::ToggleOverlayView(event->key()==Qt::Key_F2);
             TouchReleased();
             InputCommon::GetMotionEmu()->EndTilt();
@@ -610,6 +643,21 @@ void GRenderWindow::mousePressEvent(QMouseEvent* event) {
 #endif
 #ifdef ENABLE_MM3D_GAME_FOLDER
     if(!Settings::values.swap_screen.GetValue()) {
+        if (!is_secondary && event->button() == Qt::LeftButton &&
+            MM3D::MouseLook::enabled.load(std::memory_order_relaxed) &&
+            !MM3D::overlay_visible.load()) {
+            if (!MM3D::MouseLook::captured.load(std::memory_order_relaxed)) {
+                setFocus();
+                MM3D::MouseLook::SetCaptured(true);
+                setCursor(QCursor(Qt::BlankCursor));
+                if (child_widget) {
+                    child_widget->setCursor(QCursor(Qt::BlankCursor));
+                }
+                QCursor::setPos(mapToGlobal(rect().center()));
+            }
+            event->accept();
+            return;
+        }
         emit MouseActivity();event->accept();return;
     }
 #endif
@@ -638,6 +686,24 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     }
 #endif
 #ifdef ENABLE_MM3D_GAME_FOLDER
+    if (!is_secondary && MM3D::MouseLook::captured.load(std::memory_order_relaxed)) {
+        if (!MM3D::MouseLook::enabled.load(std::memory_order_relaxed) ||
+            MM3D::overlay_visible.load() || !has_focus ||
+            Settings::values.swap_screen.GetValue()) {
+            ReleaseMouseLook();
+        } else {
+            const QPoint center = mapToGlobal(rect().center());
+            const QPoint current = event->globalPosition().toPoint();
+            const QPoint delta = current - center;
+            if (delta.x() != 0 || delta.y() != 0) {
+                MM3D::MouseLook::AddDelta(static_cast<float>(delta.x()),
+                                          static_cast<float>(delta.y()));
+                QCursor::setPos(center);
+            }
+            event->accept();
+            return;
+        }
+    }
     if(!Settings::values.swap_screen.GetValue()) {
         emit MouseActivity();event->accept();return;
     }
@@ -759,6 +825,9 @@ bool GRenderWindow::event(QEvent* event) {
 
 void GRenderWindow::focusOutEvent(QFocusEvent* event) {
     QWidget::focusOutEvent(event);
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    ReleaseMouseLook();
+#endif
     if (auto* keyboard = InputCommon::GetKeyboard(); keyboard) {
         keyboard->ReleaseAllKeys();
     }
@@ -962,6 +1031,9 @@ void GRenderWindow::OnEmulationStarting(EmuThread* emu_thread) {
 }
 
 void GRenderWindow::OnEmulationStopping() {
+#ifdef ENABLE_MM3D_GAME_FOLDER
+    ReleaseMouseLook();
+#endif
     emu_thread = nullptr;
 }
 
