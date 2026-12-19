@@ -46,11 +46,17 @@ public:
         manual_bias = bias_dps;
         auto_bias = {0.0f, 0.0f, 0.0f};
         still_time = 0.0f;
+        virtual_gravity = {0.0f, -1.0f, 0.0f};
     }
 
     std::array<float, 3> ManualBias() const {
         std::scoped_lock lock{mutex};
         return manual_bias;
+    }
+
+    std::array<float, 3> VirtualGravity() const {
+        std::scoped_lock lock{mutex};
+        return virtual_gravity;
     }
 
     void ResetAutoBias() {
@@ -59,6 +65,7 @@ public:
         rest_ref = {0.0f, 0.0f, 0.0f};
         still_time = 0.0f;
         has_rest_ref = false;
+        virtual_gravity = {0.0f, -1.0f, 0.0f};
     }
 
     void RequestCalibration() {
@@ -182,10 +189,69 @@ public:
 
         const float sx = std::clamp(cfg.sensitivity_x, 0.25f, 4.0f) * (cfg.invert_x ? -1.0f : 1.0f);
         const float sy = std::clamp(cfg.sensitivity_y, 0.25f, 4.0f) * (cfg.invert_y ? -1.0f : 1.0f);
-        return {u[0] * sy, u[1] * sx, u[2] * sx};
+        const std::array<float, 3> out{u[0] * sy, u[1] * sx, u[2] * sx};
+        {
+            std::scoped_lock lock{mutex};
+            AdvanceVirtualGravity(out, dt);
+        }
+        return out;
     }
 
 private:
+    // Rotate the 3DS body-frame unit gravity vector in exact lockstep with conditioned angular
+    // velocity so MM3D's gyro+accelerometer fusion never drifts vertically or fights sensitivity/invert.
+    void AdvanceVirtualGravity(const std::array<float, 3>& gyro_dps, float dt) noexcept {
+        const std::array<float, 3> theta{
+            gyro_dps[0] * kDegToRad * dt,
+            gyro_dps[1] * kDegToRad * dt,
+            gyro_dps[2] * kDegToRad * dt,
+        };
+        const float angle = Magnitude(theta);
+        if (angle <= 1e-7f) {
+            return;
+        }
+        const float inv_a = 1.0f / angle;
+        const std::array<float, 3> k{theta[0] * inv_a, theta[1] * inv_a, theta[2] * inv_a};
+        const auto& v = virtual_gravity;
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        const float kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+        // Cross product k x v
+        const std::array<float, 3> cx{
+            k[1] * v[2] - k[2] * v[1],
+            k[2] * v[0] - k[0] * v[2],
+            k[0] * v[1] - k[1] * v[0],
+        };
+        // Rotate v by -angle around k (body rotates by +angle -> world down rotates by -angle in body)
+        std::array<float, 3> next{
+            v[0] * c - cx[0] * s + k[0] * kv * (1.0f - c),
+            v[1] * c - cx[1] * s + k[1] * kv * (1.0f - c),
+            v[2] * c - cx[2] * s + k[2] * kv * (1.0f - c),
+        };
+        const float len = Magnitude(next);
+        if (len <= 1e-6f || !std::isfinite(len)) {
+            virtual_gravity = {0.0f, -1.0f, 0.0f};
+            return;
+        }
+        next[0] /= len;
+        next[1] /= len;
+        next[2] /= len;
+        // Keep within +/-75 deg of upright (0, -1, 0) so accumulated motion never flips upside-down.
+        constexpr float kMaxY = -0.258819045f; // -cos(75 deg)
+        constexpr float kHorizAtMax = 0.965925826f; // sin(75 deg)
+        if (next[1] > kMaxY) {
+            next[1] = kMaxY;
+            const float h = std::hypot(next[0], next[2]);
+            if (h > 1e-6f) {
+                next[0] *= kHorizAtMax / h;
+                next[2] *= kHorizAtMax / h;
+            } else {
+                next = {0.0f, -1.0f, 0.0f};
+            }
+        }
+        virtual_gravity = next;
+    }
+
     static float Magnitude(const std::array<float, 3>& v) noexcept {
         return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     }
@@ -200,6 +266,7 @@ private:
     std::array<float, 3> manual_bias{0.0f, 0.0f, 0.0f};
     std::array<float, 3> auto_bias{0.0f, 0.0f, 0.0f};
     std::array<float, 3> rest_ref{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> virtual_gravity{0.0f, -1.0f, 0.0f};
     bool has_rest_ref{false};
     float still_time{0.0f};
 

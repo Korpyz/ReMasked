@@ -387,7 +387,8 @@ static std::atomic<bool> gamepadPictograph;
 static std::array<std::atomic<float>, 6> motionValues{};
 
 static std::array<float, 6> sampleMotion(GCController* controller, bool switchPro) {
-    constexpr std::array<float, 6> neutral{0.f, 0.f, -1.f, 0.f, 0.f, 0.f};
+    // 3DS HID coordinates: Y+ is up, so level gravity at rest is (0, -1, 0).
+    constexpr std::array<float, 6> neutral{0.f, -1.f, 0.f, 0.f, 0.f, 0.f};
     if (motionSource == 0) return neutral;
     const double now = CACurrentMediaTime();
     const float dt = (lastMotionSampleTime > 0.0)
@@ -403,7 +404,7 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
     cfg.invert_y = invertMotionY;
     cfg.auto_zero = gyroAutoZero;
 
-    const auto sample = [&](int slot, auto gyro, auto gravity,
+    const auto sample = [&](int slot, auto gyro,
                             int orientation, double baseX) -> std::array<float, 6> {
         const auto orient = [orientation](double x, double y, double z) {
 #if !TARGET_OS_TV
@@ -417,12 +418,6 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
             return std::array{x, y, z};
 #endif
         };
-        const auto g = orient(gravity.x, gravity.y, gravity.z);
-        const bool hasGravity = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) > 0.01;
-        const float ax = hasGravity ? float(g[0] * baseX) : 0.f;
-        const float ay = hasGravity ? float(-g[1]) : 0.f;
-        const float az = hasGravity ? float(g[2]) : -1.f;
-
         const auto r = orient(gyro.x, gyro.y, gyro.z);
         const std::array<float, 3> rawDps{
             float(-r[0] * MM3D::GyroFilter::kRadToDeg),
@@ -430,8 +425,9 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
             float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
         };
         const auto conditioned = motionConditioners[slot].Process(rawDps, cfg, dt);
-        // Libretro expects acceleration in g and angular velocity in rad/s.
-        return {ax, ay, az,
+        const auto vg = motionConditioners[slot].VirtualGravity();
+        // Libretro expects 3DS acceleration in g (Y+ up -> level down = (0, -1, 0)) and gyro in rad/s.
+        return {vg[0], vg[1], vg[2],
                 conditioned[0] * MM3D::GyroFilter::kDegToRad,
                 conditioned[1] * MM3D::GyroFilter::kDegToRad,
                 conditioned[2] * MM3D::GyroFilter::kDegToRad};
@@ -444,7 +440,7 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
             auto rotation = sensors.rotationRate;
             const auto& bias = motionCalibration[1];
             rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
-            return sample(1, rotation, sensors.gravity, 0, switchPro ? -1.0 : 1.0);
+            return sample(1, rotation, 0, switchPro ? -1.0 : 1.0);
         }
         if (motionSource == 2) return neutral;
     }
@@ -456,7 +452,7 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
     auto rotation = state.rotationRate;
     const auto& bias = motionCalibration[0];
     rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
-    return sample(0, rotation, state.gravity,
+    return sample(0, rotation,
                   static_cast<UIInterfaceOrientation>(motionOrientation.load()), -1.0);
 #endif
 }

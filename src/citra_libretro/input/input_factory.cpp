@@ -111,7 +111,7 @@ public:
     }
 
     std::tuple<Common::Vec3<float>, Common::Vec3<float>> GetStatus() const override {
-        Common::Vec3<float> accel = {0.0f, 0.0f, -1.0f}; // Default gravity pointing down
+        Common::Vec3<float> accel = {0.0f, -1.0f, 0.0f}; // Default 3DS gravity pointing down (Y+ is up)
         Common::Vec3<float> gyro = {0.0f, 0.0f, 0.0f};   // Default no rotation
 
         if (sensor_get_input_callback) {
