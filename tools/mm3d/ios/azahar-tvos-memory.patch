@@ -6,7 +6,7 @@ index f33f0b9c..2c486b47 100644
  
  #include <cstdio>
  #include <cstdlib>
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +#include <algorithm>
 +#include <dispatch/dispatch.h>
 +#include <mach/mach.h>
@@ -19,7 +19,7 @@ index f33f0b9c..2c486b47 100644
  MICROPROFILE_DEFINE(CustomTexManager_TickFrame, "CustomTexManager", "TickFrame",
                      MP_RGB(54, 16, 32));
  
-+#if !defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if !defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) && !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
  constexpr std::size_t MAX_UPLOADS_PER_TICK = 8;
 +#else
 +using TVClock = std::chrono::steady_clock;
@@ -54,7 +54,7 @@ index f33f0b9c..2c486b47 100644
      : system{system_}, image_interface{*system.GetImageInterface()},
 -      async_custom_loading{Settings::values.async_custom_loading.GetValue()} {}
 +      async_custom_loading{Settings::values.async_custom_loading.GetValue()} {
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    ObserveTVPressure();
 +#endif
 +}
@@ -63,7 +63,7 @@ index f33f0b9c..2c486b47 100644
  
  void CustomTexManager::TickFrame() {
      MICROPROFILE_SCOPE(CustomTexManager_TickFrame);
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    ++tv_frame;
 +    SampleTVMemory();
 +    const auto uploads_per_frame = tv_budget.uploads_per_frame;
@@ -86,7 +86,7 @@ index f33f0b9c..2c486b47 100644
              break;
          }
      }
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    if (tv_decoder_busy.load(std::memory_order_acquire)) return;
 +    if (tv_frame % 8 == 0 || !tv_decodes.empty()) TrimTVDecodedTextures();
 +    if (!tv_decodes.empty() && !tv_budget.pause_decoding) {
@@ -102,7 +102,7 @@ index f33f0b9c..2c486b47 100644
 +#endif
  }
  
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +void CustomTexManager::SampleTVMemory() {
 +    const auto now = std::chrono::steady_clock::now();
 +    if (now < tv_next_sample) return;
@@ -114,9 +114,9 @@ index f33f0b9c..2c486b47 100644
 +    const u64 footprint = info.phys_footprint >> 20;
 +    const u64 headroom = os_proc_available_memory() >> 20;
 +    const auto stamp = now.time_since_epoch().count();
-+    const u64 minimum = stamp < tv_critical_until.load(std::memory_order_relaxed) ? 1792
-+                       : stamp < tv_warning_until.load(std::memory_order_relaxed) ? 1536 : 0;
-+    tv_budget = MM3D::TextureBudgetForTV(std::max(footprint, minimum), headroom);
++    const u64 avail = stamp < tv_critical_until.load(std::memory_order_relaxed) ? std::min<u64>(headroom, 64)
++                    : stamp < tv_warning_until.load(std::memory_order_relaxed) ? std::min<u64>(headroom, 384) : headroom;
++    tv_budget = MM3D::TextureBudgetForApple(footprint, avail);
 +    if (now < tv_next_log) return;
 +    tv_next_log = now + std::chrono::seconds(10);
 +    std::fprintf(stderr, "REMASKED_AZAHAR_TV_MEMORY footprint_mib=%llu headroom_mib=%llu decoded_mib=%llu decoded_budget_mib=%llu resident_budget_mib=%llu queued=%zu\n",
@@ -170,7 +170,7 @@ index f33f0b9c..2c486b47 100644
          if (!ParseFilename(file, texture)) {
              continue;
          }
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +        texture->interface_texture = texture->path.find("/UI/") != std::string::npos ||
 +            texture->path.find("/CUSTOM_HUD/") != std::string::npos ||
 +            texture->path.find("/ReMaskedHUD/") != std::string::npos;
@@ -188,7 +188,7 @@ index f33f0b9c..2c486b47 100644
  
  void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
                                         const VideoCore::DiskResourceLoadCallback& callback) {
-+#if !defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if !defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) && !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
      u64 size_sum = 0;
      std::size_t preloaded = 0;
      const u64 sys_mem = Common::GetMemInfo().total_physical_memory;
@@ -204,7 +204,7 @@ index f33f0b9c..2c486b47 100644
  }
  
  bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    for (auto* texture : material->textures) {
 +        if (texture) texture->last_use_frame = tv_frame;
 +    }
@@ -239,7 +239,7 @@ index fa945379..c688ddc0 100644
  #pragma once
  
  #include <list>
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +#include <chrono>
 +#include <deque>
 +#include "mm3d/tv_texture_budget.h"
@@ -251,7 +251,7 @@ index fa945379..c688ddc0 100644
  
      /// Processes queued texture uploads
      void TickFrame();
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    const MM3D::TVTextureBudget& TVBudget() const { return tv_budget; }
 +#endif
  
@@ -261,12 +261,12 @@ index fa945379..c688ddc0 100644
      std::unordered_map<std::string, std::vector<u64>> path_to_hash_map;
      std::vector<std::unique_ptr<CustomTexture>> custom_textures;
      std::list<AsyncUpload> async_uploads;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    void SampleTVMemory();
 +    void TrimTVDecodedTextures();
 +    std::deque<Material*> tv_decodes;
 +    std::atomic_bool tv_decoder_busy{false};
-+    MM3D::TVTextureBudget tv_budget = MM3D::TextureBudgetForTV(0, 2048);
++    MM3D::TVTextureBudget tv_budget = MM3D::TextureBudgetForApple(0, 2048);
 +    std::chrono::steady_clock::time_point tv_next_sample{}, tv_next_log{};
 +    u64 tv_frame = 0;
 +    u64 tv_decoded_bytes = 0;
@@ -290,7 +290,7 @@ index c32651fd..e3eb6cb9 100644
  
  namespace {
  
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +void LimitTVTexture(std::vector<u8>& data, u32& width, u32& height, u32 max_dimension) {
 +    while (width > max_dimension || height > max_dimension) {
 +        const u32 w = std::max(1U, (width + 1) / 2), h = std::max(1U, (height + 1) / 2);
@@ -327,7 +327,7 @@ index c32651fd..e3eb6cb9 100644
          Common::FlipRGBA8Texture(data, width, height);
      }
      format = CustomPixelFormat::RGBA8;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    if (max_tv_dimension) LimitTVTexture(data, width, height, max_tv_dimension);
 +#endif
  }
@@ -340,7 +340,7 @@ index c32651fd..e3eb6cb9 100644
 -    width = textures[0]->width;
 -    height = textures[0]->height;
 -    format = textures[0]->format;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    if (std::any_of(textures.begin(), textures.end(), [](const auto* texture) {
 +            return texture && !texture->IsLoaded();
 +        })) {
@@ -353,7 +353,7 @@ index c32651fd..e3eb6cb9 100644
 +        width = textures[0]->width;
 +        height = textures[0]->height;
 +        format = textures[0]->format;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +        metadata_ready = true;
 +    }
 +#endif
@@ -368,7 +368,7 @@ index d168627c..6573a976 100644
      CustomFileFormat file_format;
      std::vector<u8> data;
      MapType type;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    u64 last_use_frame = 0;
 +    bool interface_texture = false;
 +    bool remasked_hud_atlas = false;
@@ -381,7 +381,7 @@ index d168627c..6573a976 100644
      CustomPixelFormat format;
      std::array<CustomTexture*, MAX_MAPS> textures;
      std::atomic<DecodeState> state{};
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    bool metadata_ready = false;
 +#endif
  
@@ -395,7 +395,7 @@ index 7313f0d4..0af01226 100644
  // Refer to the LICENSE.txt file included.
  
  #pragma once
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +#include <cstdio>
 +#endif
  
@@ -405,7 +405,7 @@ index 7313f0d4..0af01226 100644
  void RasterizerCache<T>::TickFrame() {
      custom_tex_manager.TickFrame();
      RunGarbageCollector();
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    if (++tv_cache_frame % 8 == 0) TrimTVCustomSurfaces();
 +#endif
  
@@ -415,7 +415,7 @@ index 7313f0d4..0af01226 100644
      }
  }
  
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +template <class T>
 +void RasterizerCache<T>::TrimTVCustomSurfaces() {
 +    const auto budget = custom_tex_manager.TVBudget();
@@ -464,7 +464,7 @@ index 7313f0d4..0af01226 100644
      }
  
      SurfaceId surface_id = GetSurface(params, ScaleMatch::Ignore, true, initial_flags);
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    if (auto last = tv_custom_last_use.find(surface_id); last != tv_custom_last_use.end())
 +        last->second = tv_cache_frame;
 +#endif
@@ -475,7 +475,7 @@ index 7313f0d4..0af01226 100644
          // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
          Surface& custom_surface = slot_surfaces[surface_id];
          custom_surface.UploadCustom(material, level);
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +        tv_custom_last_use[surface_id] = tv_cache_frame;
 +#endif
          if (custom_tex_manager.SkipMipmaps()) {
@@ -485,7 +485,7 @@ index 7313f0d4..0af01226 100644
      cached_pages -= flush_interval;
      dirty_regions.clear();
      page_table.clear();
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    tv_custom_last_use.clear();
 +#endif
  }
@@ -495,7 +495,7 @@ index 7313f0d4..0af01226 100644
  
  template <class T>
  void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    tv_custom_last_use.erase(surface_id);
 +#endif
      Surface& surface = slot_surfaces[surface_id];
@@ -509,7 +509,7 @@ index 40b29f76..2097d78f 100644
      std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
      std::unordered_map<SamplerParams, SamplerId> samplers;
      std::list<std::pair<SurfaceId, u64>> sentenced;
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +    void TrimTVCustomSurfaces();
 +    std::unordered_map<SurfaceId, u64> tv_custom_last_use;
 +    u64 tv_cache_frame = 0;
@@ -525,7 +525,7 @@ index 077541cd..17b784d6 100644
      const VmaAllocatorCreateInfo allocator_info = {
          .physicalDevice = physical_device,
          .device = GetDevice(),
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +        .preferredLargeHeapBlockSize = 32ULL * 1024 * 1024,
 +#endif
          .pVulkanFunctions = &functions,
@@ -539,7 +539,7 @@ index 5e2c8e25..94311eaf 100644
  using namespace Common::Literals;
  using namespace Pica::Shader::Generator;
  
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +constexpr u64 STREAM_BUFFER_SIZE = 32_MiB;
 +#else
  constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
@@ -555,7 +555,7 @@ index c23f70dc..75427571 100644
      };
  }
  
-+#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__)
++#if defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 +constexpr u64 UPLOAD_BUFFER_SIZE = 128_MiB;
 +#else
  constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
