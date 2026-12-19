@@ -463,7 +463,7 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
     const auto& bias = motionCalibration[0];
     rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
     return sample(0, rotation,
-                  static_cast<UIInterfaceOrientation>(motionOrientation.load()), -1.0);
+                  static_cast<UIInterfaceOrientation>(motionOrientation.load()), 1.0);
 #endif
 }
 
