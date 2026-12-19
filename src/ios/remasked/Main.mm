@@ -419,11 +419,19 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
 #endif
         };
         const auto r = orient(gyro.x, gyro.y, gyro.z);
-        const std::array<float, 3> rawDps{
-            float(-r[0] * MM3D::GyroFilter::kRadToDeg),
-            float(r[1] * baseX * MM3D::GyroFilter::kRadToDeg),
-            float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
-        };
+        // Built-in CoreMotion (slot 0, held upright) has yaw on r[1] and roll on r[2].
+        // External GCController GCMotion (slot 1, held horizontally) has yaw on r[2] and roll on r[1].
+        const std::array<float, 3> rawDps = (slot == 1)
+            ? std::array<float, 3>{
+                  float(-r[0] * MM3D::GyroFilter::kRadToDeg),
+                  float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
+                  float(-r[1] * baseX * MM3D::GyroFilter::kRadToDeg),
+              }
+            : std::array<float, 3>{
+                  float(-r[0] * MM3D::GyroFilter::kRadToDeg),
+                  float(r[1] * baseX * MM3D::GyroFilter::kRadToDeg),
+                  float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
+              };
         const auto conditioned = motionConditioners[slot].Process(rawDps, cfg, dt);
         const auto vg = motionConditioners[slot].VirtualGravity();
         // Libretro expects 3DS acceleration in g (Y+ up -> level down = (0, -1, 0)) and gyro in rad/s.
