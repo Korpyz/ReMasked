@@ -1,0 +1,105 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index f6d5442..b911d91 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -54,6 +54,7 @@
+ #include "common/string_util.h"
+ #include "core/core.h"
+ #include "core/frontend/applets/default_applets.h"
++#include "core/frontend/applets/swkbd.h"
+ #include "core/frontend/image_interface.h"
+ #include "core/hle/kernel/kernel.h"
+ #include "core/hle/kernel/memory.h"
+@@ -78,6 +79,52 @@ public:
+ 
+ CitraLibRetro* emu_instance;
+ 
++namespace {
++class RemaskedLibRetroKeyboard final : public Frontend::SoftwareKeyboard {
++public:
++    RemaskedLibRetroKeyboard() {
++        alive.store(true, std::memory_order_relaxed);
++    }
++    ~RemaskedLibRetroKeyboard() override {
++        alive.store(false, std::memory_order_relaxed);
++    }
++
++    void Execute(const Frontend::KeyboardConfig& config_) override {
++        SoftwareKeyboard::Execute(config_);
++        const int btn_cfg = static_cast<int>(this->config.button_config);
++        const int ok_button = btn_cfg > 0 ? btn_cfg : 0;
++        const int max_len = this->config.max_text_length > 0 ? this->config.max_text_length : 8;
++        const std::string title = this->config.hint_text;
++        RemaskedKeyboardRequest req{
++            title.c_str(), "Link", max_len, btn_cfg, &RemaskedLibRetroKeyboard::OnHostSubmit, this,
++        };
++        if (!LibRetro::TryEnvironment(RemaskedShowKeyboard, &req)) {
++            Finalize("Link", static_cast<u8>(ok_button));
++        }
++    }
++
++    void ShowError(const std::string& error) override {
++        LOG_WARNING(Applet_SWKBD, "Software keyboard error: {}", error);
++    }
++
++private:
++    static void OnHostSubmit(void* context, const char* text, int button) {
++        if (!alive.load(std::memory_order_relaxed) || !context) {
++            return;
++        }
++        auto* self = static_cast<RemaskedLibRetroKeyboard*>(context);
++        const int btn_cfg = static_cast<int>(self->config.button_config);
++        const u8 ok_button = static_cast<u8>(btn_cfg > 0 ? btn_cfg : 0);
++        const u8 chosen = static_cast<u8>(std::clamp(button, 0, int(ok_button)));
++        const std::string value = text ? text : "";
++        if (self->Finalize(value, chosen) != Frontend::ValidationError::None) {
++            self->Finalize("Link", ok_button);
++        }
++    }
++    inline static std::atomic<bool> alive{false};
++};
++} // namespace
++
+ void retro_init() {
+     emu_instance = new CitraLibRetro();
+     Common::Log::LibRetroStart(LibRetro::GetLoggingBackend());
+@@ -92,6 +139,8 @@ void retro_init() {
+ 
+     // Setup default, stub handlers for HLE applets
+     Frontend::RegisterDefaultApplets(Core::System::GetInstance());
++    Core::System::GetInstance().RegisterSoftwareKeyboard(
++        std::make_shared<RemaskedLibRetroKeyboard>());
+ 
+     // Register generic image interface
+     Core::System::GetInstance().RegisterImageInterface(
+diff --git a/src/citra_libretro/remasked_settings_bridge.h b/src/citra_libretro/remasked_settings_bridge.h
+index 6cf4081..ec84a7f 100644
+--- a/src/citra_libretro/remasked_settings_bridge.h
++++ b/src/citra_libretro/remasked_settings_bridge.h
+@@ -44,3 +44,13 @@ struct RemaskedGameSettings {
+     RemaskedGameplayOptions gameplay;
+     friend bool operator==(const RemaskedGameSettings&, const RemaskedGameSettings&) = default;
+ };
++
++inline constexpr unsigned RemaskedShowKeyboard = RETRO_ENVIRONMENT_PRIVATE | 5;
++struct RemaskedKeyboardRequest {
++    const char* title;
++    const char* default_text;
++    int max_length;
++    int button_config;
++    void (*submit)(void* context, const char* text, int button);
++    void* context;
++};
+diff --git a/src/core/hle/service/cfg/cfg_defaults.cpp b/src/core/hle/service/cfg/cfg_defaults.cpp
+index f898f43..36920f9 100644
+--- a/src/core/hle/service/cfg/cfg_defaults.cpp
++++ b/src/core/hle/service/cfg/cfg_defaults.cpp
+@@ -38,7 +38,7 @@ constexpr u8 DEFAULT_SOUND_OUTPUT_MODE = SOUND_STEREO;
+ // constants.
+ constexpr u64_le DEFAULT_CONSOLE_ID = 0;
+ constexpr u32_le DEFAULT_CONSOLE_RANDOM_NUMBER = 0;
+-constexpr UsernameBlock DEFAULT_USERNAME{{u"AZAHAR"}, 0, 0};
++constexpr UsernameBlock DEFAULT_USERNAME{{u"Link"}, 0, 0};
+ constexpr BirthdayBlock DEFAULT_BIRTHDAY{11, 7}; // November 7th, 2024
+ constexpr u8 DEFAULT_LANGUAGE = LANGUAGE_EN;
+ constexpr ConsoleCountryInfo DEFAULT_COUNTRY_INFO{

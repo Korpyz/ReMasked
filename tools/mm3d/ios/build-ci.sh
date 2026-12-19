@@ -41,6 +41,8 @@ test "$(cat "$work/upstream/GIT-COMMIT")" = 396b4c3c947afd69fada5c4a1270da0d2717
     git apply "$repo/tools/mm3d/ios/azahar-tvos.patch"
     git apply --check "$repo/tools/mm3d/ios/azahar-tvos-memory.patch"
     git apply "$repo/tools/mm3d/ios/azahar-tvos-memory.patch"
+    git apply --check "$repo/tools/mm3d/ios/azahar-ios-keyboard.patch"
+    git apply "$repo/tools/mm3d/ios/azahar-ios-keyboard.patch"
 )
 ln -s "$repo/src/mm3d" "$work/upstream/src/mm3d"
 

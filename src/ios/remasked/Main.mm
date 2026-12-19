@@ -245,6 +245,10 @@ static std::atomic<int16_t> moveX, moveY, lookX, lookY;
 static std::atomic<bool> touchPictograph;
 static bool pictographStickHeld;
 static dispatch_block_t touchSettings;
+static void (^presentKeyboardPrompt)(NSString* title, NSString* initial, int maxLength,
+                                     int buttonConfig,
+                                     void (*submit)(void* context, const char* text, int button),
+                                     void* context);
 #if !TARGET_OS_TV
 static CMMotionManager* motion;
 static std::atomic<int> motionOrientation;
@@ -556,6 +560,25 @@ static bool environment(unsigned command, void* data) {
         *static_cast<MM3D::TouchHud::State*>(data) = landscapeArtwork && !airPlayScreen
             ? touchHud : MM3D::TouchHud::State{};
         return true;
+    case RemaskedShowKeyboard: {
+        const auto& req = *static_cast<const RemaskedKeyboardRequest*>(data);
+        NSString* title = (req.title && req.title[0]) ? @(req.title) : @"Enter File Name";
+        NSString* initial = (req.default_text && req.default_text[0]) ? @(req.default_text) : @"Link";
+        const int maxLength = req.max_length > 0 ? req.max_length : 8;
+        const int buttonConfig = req.button_config;
+        auto submit = req.submit;
+        void* context = req.context;
+        auto handler = presentKeyboardPrompt;
+        if (!handler) {
+            const int okButton = buttonConfig > 0 ? buttonConfig : 0;
+            if (submit) submit(context, initial.UTF8String, okButton);
+            return true;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            handler(title, initial, maxLength, buttonConfig, submit, context);
+        });
+        return true;
+    }
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
     case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
         *static_cast<const char**>(data) = dataDirectory.c_str(); return true;
@@ -899,6 +922,63 @@ static __weak ReMaskedPrototype* airPlayHost;
     [self.view addSubview:self.bottomTouchView];
     __weak ReMaskedPrototype* host = self;
     touchSettings = ^{ [host openSettings]; };
+    presentKeyboardPrompt = ^(NSString* title, NSString* initial, int maxLength, int buttonConfig,
+                              void (*submit)(void* context, const char* text, int button),
+                              void* context) {
+        ReMaskedPrototype* strongHost = host;
+        const int okButton = buttonConfig > 0 ? buttonConfig : 0;
+        if (!strongHost || strongHost.presentedViewController) {
+            if (submit) submit(context, initial.UTF8String, okButton);
+            return;
+        }
+        strongHost.screen.paused = YES;
+#if TARGET_OS_TV
+        strongHost.controllerUserInteractionEnabled = YES;
+#endif
+        gamepadButtons.store(0, std::memory_order_relaxed);
+        touchButtons.store(0, std::memory_order_relaxed);
+        auto resume = ^{
+            launcherConfirmHeldOnStart = gameplayController().extendedGamepad.buttonA.pressed;
+            settingsBackHeldOnResume = gameplayController().extendedGamepad.buttonB.pressed;
+#if TARGET_OS_TV
+            strongHost.controllerUserInteractionEnabled = gameplayController() == nil;
+#endif
+            strongHost.screen.paused = NO;
+        };
+        UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
+            message:[NSString stringWithFormat:@"Enter a name (up to %d characters).", maxLength]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
+            field.text = initial;
+            field.placeholder = @"Link";
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+            field.returnKeyType = UIReturnKeyDone;
+            field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        }];
+        if (buttonConfig >= 1) {
+            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel
+                handler:^(UIAlertAction*) {
+                    if (submit) submit(context, "", 0);
+                    resume();
+                }]];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction*) {
+                NSString* entered = alert.textFields.firstObject.text ?: @"";
+                NSString* trimmed = [entered stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (trimmed.length == 0) trimmed = @"Link";
+                if (trimmed.length > (NSUInteger)maxLength) {
+                    NSRange range = [trimmed rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, (NSUInteger)maxLength)];
+                    trimmed = [trimmed substringWithRange:range];
+                    while (trimmed.length > (NSUInteger)maxLength && trimmed.length > 0) {
+                        trimmed = [trimmed substringToIndex:trimmed.length - 1];
+                    }
+                }
+                if (submit) submit(context, trimmed.UTF8String, okButton);
+                resume();
+            }]];
+        [strongHost presentViewController:alert animated:YES completion:nil];
+    };
     self.launcher = [UIView new];
     self.launcher.backgroundColor = [UIColor colorWithRed:8/255.0 green:7/255.0 blue:13/255.0 alpha:1];
     [self.view addSubview:self.launcher];

@@ -45,6 +45,16 @@ struct RemaskedGameSettings {
     friend bool operator==(const RemaskedGameSettings&, const RemaskedGameSettings&) = default;
 };
 
+inline constexpr unsigned RemaskedShowKeyboard = RETRO_ENVIRONMENT_PRIVATE | 5;
+struct RemaskedKeyboardRequest {
+    const char* title;
+    const char* default_text;
+    int max_length;
+    int button_config;
+    void (*submit)(void* context, const char* text, int button);
+    void* context;
+};
+
 extern "C" void remasked_get_cheats(int* state);
 extern "C" bool remasked_queue_cheat(int action);
 extern "C" bool remasked_set_continuous_cheat(int index, bool enabled);
