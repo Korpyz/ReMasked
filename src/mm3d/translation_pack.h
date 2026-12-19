@@ -82,8 +82,8 @@ inline std::optional<std::string> NormalizeRelativePath(std::string_view raw) {
                 break;
             }
             const std::string needle = "/" + std::string(root);
-            if (const auto pos = lower.find(needle); pos != std::string::npos) {
-                rel = path.substr(pos + 1);
+            if (const auto root_pos = lower.find(needle); root_pos != std::string::npos) {
+                rel = path.substr(root_pos + 1);
                 matched = true;
                 break;
             }
