@@ -342,6 +342,10 @@ bool Settings::Load(const QString& path) {
 #ifdef ENABLE_MM3D_GAME_FOLDER
     desktop_motion_source = std::clamp(object.value("desktop_motion_source").toInt(0), 0, 2);
     desktop_gyro_sensitivity = std::clamp(float(object.value("desktop_gyro_sensitivity").toDouble(1)), .25f, 4.f);
+    desktop_gyro_sensitivity_x = std::clamp(float(object.value("desktop_gyro_sensitivity_x").toDouble(desktop_gyro_sensitivity)), .25f, 4.f);
+    desktop_gyro_sensitivity_y = std::clamp(float(object.value("desktop_gyro_sensitivity_y").toDouble(desktop_gyro_sensitivity)), .25f, 4.f);
+    desktop_gyro_deadzone = std::clamp(object.value("desktop_gyro_deadzone").toInt(10), 0, 50);
+    desktop_gyro_auto_zero = object.value("desktop_gyro_auto_zero").toBool(true);
     desktop_invert_aim_x = object.value("desktop_invert_aim_x").toBool();
     desktop_invert_aim_y = object.value("desktop_invert_aim_y").toBool();
     mouse_look_enabled = object.value("mouse_look_enabled").toBool(false);
@@ -444,7 +448,9 @@ bool Settings::Save(const QString& path) const {
     QJsonObject object{{"version", 1}, {"accurate_hle_audio",accurate_hle_audio}, {"damage_multiplier",damage_multiplier}, {"disable_heart_drops",disable_heart_drops}, {"disable_rupee_drops",disable_rupee_drops}, {"disable_fairy_drops",disable_fairy_drops}, {"disable_magic_drops",disable_magic_drops}, {"disable_ammo_pickups",disable_ammo_pickups}, {"lose_rupees_on_death",lose_rupees_on_death}, {"world_ends_on_death",world_ends_on_death}, {"advance_six_hours_on_death",advance_six_hours_on_death}, {"fast_time",fast_time}, {"double_prices",double_prices}, {"price_multiplier",price_multiplier}, {"inventory_panel_x",inventory_menu.x}, {"inventory_panel_y",inventory_menu.y}, {"inventory_panel_scale",inventory_menu.scale}, {"dialogue_scale",dialogue_scale}, {"dialogue_y",dialogue_y}, {"dialogue_background_width",dialogue_background_width}, {"dialogue_indicator_x",dialogue_indicator_x}, {"dialogue_indicator_y",dialogue_indicator_y}, {"indicator", indicator}, {"show_performance", show_performance}, {"show_startup_settings_hint", show_startup_settings_hint},
         {"scale", scale}, {"android_menu_text_size",android_menu_text_size}, {"desktop_menu_text_size",desktop_menu_text_size}, {"opacity", opacity}, {"x", x}, {"y", y},
 #ifdef ENABLE_MM3D_GAME_FOLDER
-        {"desktop_motion_source",desktop_motion_source},{"desktop_gyro_sensitivity",desktop_gyro_sensitivity},
+        {"desktop_motion_source",desktop_motion_source},{"desktop_gyro_sensitivity",desktop_gyro_sensitivity_x},
+        {"desktop_gyro_sensitivity_x",desktop_gyro_sensitivity_x},{"desktop_gyro_sensitivity_y",desktop_gyro_sensitivity_y},
+        {"desktop_gyro_deadzone",desktop_gyro_deadzone},{"desktop_gyro_auto_zero",desktop_gyro_auto_zero},
         {"desktop_invert_aim_x",desktop_invert_aim_x},{"desktop_invert_aim_y",desktop_invert_aim_y},
         {"mouse_look_enabled",mouse_look_enabled},{"mouse_look_sensitivity",mouse_look_sensitivity},
         {"mouse_look_invert_x",mouse_look_invert_x},{"mouse_look_invert_y",mouse_look_invert_y},

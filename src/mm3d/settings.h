@@ -72,6 +72,10 @@ struct Settings {
 #ifdef ENABLE_MM3D_GAME_FOLDER
     int desktop_motion_source = 0;
     float desktop_gyro_sensitivity = 1.f;
+    float desktop_gyro_sensitivity_x = 1.f;
+    float desktop_gyro_sensitivity_y = 1.f;
+    int desktop_gyro_deadzone = 10;
+    bool desktop_gyro_auto_zero = true;
     bool desktop_invert_aim_x = false, desktop_invert_aim_y = false;
     bool mouse_look_enabled = false;
     float mouse_look_sensitivity = 1.f;

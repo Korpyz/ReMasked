@@ -472,9 +472,7 @@ void Module::UpdateGyroscopeCallback(std::uintptr_t user_data, s64 cycles_late) 
         std::tie(std::ignore, gyro) = motion_device->GetStatus();
         double stretch = system.perf_stats->GetLastFrameTimeScale();
 #ifdef ENABLE_MM3D_GAME_FOLDER
-        gyro *= MM3D::DesktopMotion::sensitivity.load();
-        if (MM3D::DesktopMotion::invert_y.load()) gyro.x = -gyro.x;
-        if (MM3D::DesktopMotion::invert_x.load()) { gyro.y = -gyro.y; gyro.z = -gyro.z; }
+        gyro = MM3D::DesktopMotion::Filter(gyro, 0.005f);
 #endif
         gyro *= gyroscope_coef * static_cast<float>(stretch);
         gyroscope_entry.x = static_cast<s16>(gyro.x);

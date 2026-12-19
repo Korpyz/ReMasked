@@ -19,6 +19,7 @@
 #include "RemaskedSettingsBridge.h"
 #include "RemaskedController.h"
 #import "SettingsPanel.h"
+#include "mm3d/gyro_filter.h"
 #include "mm3d/touch_hud.h"
 #include "mm3d/simple_cheats.h"
 #include "mm3d/translation_pack.h"
@@ -55,7 +56,12 @@ static bool invertMotionX, invertMotionY;
 namespace Controller = ReMaskedController;
 static Controller::Assignments controllerAssignments;
 static int movementDeadZone, cameraDeadZone, triggerDeadZone;
-static float gyroSensitivity = 1.f;
+static float gyroSensitivityX = 1.f;
+static float gyroSensitivityY = 1.f;
+static int gyroDeadzonePercent = 10;
+static bool gyroAutoZero = true;
+static std::array<MM3D::GyroFilter::Conditioner, 2> motionConditioners;
+static double lastMotionSampleTime = 0.0;
 constexpr std::array PictureAspects{RemaskedNativeAspect, 16.f / 9.f, 21.f / 9.f};
 constexpr int DefaultPictureAspect = TARGET_OS_TV ? 1 : 0;
 
@@ -139,7 +145,7 @@ static void LoadGamePreferences() {
     touchControlsEnabled = Preference("TouchVisible", 1);
     touchVibration = Preference("TouchVibration", 0);
     landscapeArtwork = Preference("LandscapeArtwork", 1);
-    motionSource = Preference("MotionSource", 1);
+    motionSource = Preference("MotionSource", TARGET_OS_TV ? 2 : 3);
     invertMotionX = Preference("InvertMotionX", 0);
     invertMotionY = Preference("InvertMotionY", 0);
     for (unsigned i = 0; i < controllerAssignments.size(); ++i) {
@@ -151,7 +157,11 @@ static void LoadGamePreferences() {
     movementDeadZone = std::clamp(Preference("MovementStickDeadZone", 0), 0, 50);
     cameraDeadZone = std::clamp(Preference("CameraStickDeadZone", 0), 0, 50);
     triggerDeadZone = std::clamp(Preference("TriggerDeadZone", 0), 0, 50);
-    gyroSensitivity = std::clamp(Preference("GyroSensitivity", 100), 25, 400) / 100.f;
+    const int legacyGyro = std::clamp(Preference("GyroSensitivity", 100), 25, 400);
+    gyroSensitivityX = std::clamp(Preference("GyroSensitivityX", legacyGyro), 25, 400) / 100.f;
+    gyroSensitivityY = std::clamp(Preference("GyroSensitivityY", legacyGyro), 25, 400) / 100.f;
+    gyroDeadzonePercent = std::clamp(Preference("GyroDeadzone", 10), 0, 50);
+    gyroAutoZero = Preference("GyroAutoZero", 1) != 0;
 }
 
 static bool VerifiedTimingPatch(NSData* bytes) {
@@ -377,10 +387,24 @@ static std::atomic<bool> gamepadPictograph;
 static std::array<std::atomic<float>, 6> motionValues{};
 
 static std::array<float, 6> sampleMotion(GCController* controller, bool switchPro) {
-    if (motionSource == 0) return {};
-    const double ix = invertMotionX ? -1 : 1, iy = invertMotionY ? -1 : 1;
-    const auto sample = [iy](auto gyro, auto gravity, auto acceleration,
-                             int orientation, double aimX) -> std::array<float, 6> {
+    constexpr std::array<float, 6> neutral{0.f, 0.f, -1.f, 0.f, 0.f, 0.f};
+    if (motionSource == 0) return neutral;
+    const double now = CACurrentMediaTime();
+    const float dt = (lastMotionSampleTime > 0.0)
+        ? std::clamp(float(now - lastMotionSampleTime), 0.001f, 0.1f)
+        : (1.0f / 60.0f);
+    lastMotionSampleTime = now;
+
+    MM3D::GyroFilter::Config cfg{};
+    cfg.sensitivity_x = gyroSensitivityX;
+    cfg.sensitivity_y = gyroSensitivityY;
+    cfg.deadzone_dps = MM3D::GyroFilter::DeadzonePercentToDps(gyroDeadzonePercent);
+    cfg.invert_x = invertMotionX;
+    cfg.invert_y = invertMotionY;
+    cfg.auto_zero = gyroAutoZero;
+
+    const auto sample = [&](int slot, auto gyro, auto gravity,
+                            int orientation, double baseX) -> std::array<float, 6> {
         const auto orient = [orientation](double x, double y, double z) {
 #if !TARGET_OS_TV
             switch (orientation) {
@@ -393,33 +417,47 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
             return std::array{x, y, z};
 #endif
         };
-        const auto a = orient(gravity.x + acceleration.x, gravity.y + acceleration.y,
-                              gravity.z + acceleration.z);
+        const auto g = orient(gravity.x, gravity.y, gravity.z);
+        const bool hasGravity = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) > 0.01;
+        const float ax = hasGravity ? float(g[0] * baseX) : 0.f;
+        const float ay = hasGravity ? float(-g[1]) : 0.f;
+        const float az = hasGravity ? float(g[2]) : -1.f;
+
         const auto r = orient(gyro.x, gyro.y, gyro.z);
-        // Libretro expects acceleration in g and performs the radians conversion.
-        return {float(a[0] * aimX), float(-a[1]), float(a[2] * iy),
-                float(-r[0] * iy * gyroSensitivity), float(r[1] * aimX * gyroSensitivity),
-                float(-r[2] * aimX * gyroSensitivity)};
+        const std::array<float, 3> rawDps{
+            float(-r[0] * MM3D::GyroFilter::kRadToDeg),
+            float(r[1] * baseX * MM3D::GyroFilter::kRadToDeg),
+            float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
+        };
+        const auto conditioned = motionConditioners[slot].Process(rawDps, cfg, dt);
+        // Libretro expects acceleration in g and angular velocity in rad/s.
+        return {ax, ay, az,
+                conditioned[0] * MM3D::GyroFilter::kDegToRad,
+                conditioned[1] * MM3D::GyroFilter::kDegToRad,
+                conditioned[2] * MM3D::GyroFilter::kDegToRad};
     };
-    if (motionSource == 2) {
+
+    const bool wantExternal = (motionSource == 2) || (motionSource == 3);
+    if (wantExternal) {
         GCMotion* sensors = controllerMotion(controller);
-        if (!sensors) return {};
-        auto rotation = sensors.rotationRate;
-        const auto& bias = motionCalibration[1];
-        rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
-        return sample(rotation, sensors.gravity, sensors.userAcceleration,
-                      0, switchPro ? -ix : ix);
+        if (sensors) {
+            auto rotation = sensors.rotationRate;
+            const auto& bias = motionCalibration[1];
+            rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
+            return sample(1, rotation, sensors.gravity, 0, switchPro ? -1.0 : 1.0);
+        }
+        if (motionSource == 2) return neutral;
     }
 #if TARGET_OS_TV
-    return {};
+    return neutral;
 #else
     const auto state = motion.deviceMotion;
-    if (!state) return {};
+    if (!state) return neutral;
     auto rotation = state.rotationRate;
     const auto& bias = motionCalibration[0];
     rotation.x -= bias[0]; rotation.y -= bias[1]; rotation.z -= bias[2];
-    return sample(rotation, state.gravity, state.userAcceleration,
-                  static_cast<UIInterfaceOrientation>(motionOrientation.load()), -ix);
+    return sample(0, rotation, state.gravity,
+                  static_cast<UIInterfaceOrientation>(motionOrientation.load()), -1.0);
 #endif
 }
 
@@ -429,6 +467,7 @@ static bool sampleFrameInput(GCController* controller, GCExtendedGamepad* pad) {
     if (controller != lastController) {
         lastController = controller;
         switchPro = nintendoController(controller);
+        motionConditioners[1].ResetAutoBias();
         if (controller) NSLog(@"REMASKED_GAMEPAD category=%@ switchPro=%d", controller.productCategory, switchPro);
     }
     auto physical = physicalControllerButtons(pad, switchPro);
@@ -1871,9 +1910,16 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 }
 
 - (void)calibrateMotion {
-    const bool external = (motionSource ? motionSource : Preference("MotionDevice", 1)) == 2;
-    GCController* controller = external ? gameplayController() : nil;
-    GCMotion* sensors = controllerMotion(controller);
+    const NSInteger activeSource = motionSource ? motionSource : Preference("MotionDevice", TARGET_OS_TV ? 2 : 3);
+    GCController* connected = gameplayController();
+    GCMotion* controllerSensors = controllerMotion(connected);
+#if TARGET_OS_TV
+    const bool external = true;
+#else
+    const bool external = (activeSource == 2) || (activeSource == 3 && controllerSensors != nil);
+#endif
+    GCController* controller = external ? connected : nil;
+    GCMotion* sensors = external ? controllerSensors : nil;
     if (!external) startDeviceMotion();
 
     UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Calibrate motion"
@@ -1892,6 +1938,8 @@ static constexpr std::array<const char*, 13> TouchControlNames{
     __block NSTimer* timer;
     __block unsigned samples = 0;
     __block double stamp = 0;
+    __block bool hasRef = false;
+    auto ref = std::make_shared<std::array<double, 3>>();
     auto sum = std::make_shared<std::array<double, 3>>();
     const auto deadline = CACurrentMediaTime() + 3;
     __weak UIAlertController* weakAlert = alert;
@@ -1913,7 +1961,13 @@ static constexpr std::array<const char*, 13> TouchControlNames{
         if (present && (external || stamp != state.timestamp)) {
             stamp = state.timestamp;
 #endif
-            if (std::hypot(rotation.x, rotation.y, rotation.z) < .09) {
+            if (!hasRef) {
+                (*ref) = {rotation.x, rotation.y, rotation.z};
+                hasRef = true;
+            }
+            const double mag = std::hypot(rotation.x, rotation.y, rotation.z);
+            const double delta = std::hypot(rotation.x - (*ref)[0], rotation.y - (*ref)[1], rotation.z - (*ref)[2]);
+            if (mag < .35 && delta < .06) {
                 ++samples;
                 (*sum)[0] += rotation.x;
                 (*sum)[1] += rotation.y;
@@ -1921,6 +1975,7 @@ static constexpr std::array<const char*, 13> TouchControlNames{
             } else {
                 samples = 0;
                 sum->fill(0);
+                (*ref) = {rotation.x, rotation.y, rotation.z};
             }
         }
         if (dialog && samples < 40 && CACurrentMediaTime() < deadline) return;
@@ -1928,8 +1983,10 @@ static constexpr std::array<const char*, 13> TouchControlNames{
         timer = nil;
         if (!dialog) return;
         if (samples >= 40) {
-            auto& bias = motionCalibration[external ? 1 : 0];
+            const int slot = external ? 1 : 0;
+            auto& bias = motionCalibration[slot];
             for (unsigned i = 0; i < 3; ++i) bias[i] = (*sum)[i] / samples;
+            motionConditioners[slot].ResetAutoBias();
             [NSUserDefaults.standardUserDefaults setObject:@[@(bias[0]), @(bias[1]), @(bias[2])]
                 forKey:motionCalibrationKey(external)];
             dialog.message = @"Calibration complete.";
@@ -2025,21 +2082,35 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 #if TARGET_OS_TV
     const auto motionStart = controlsTab.Rows.size();
     controlsTab.Rows.push_back(heading("Controller gyro"));
+#else
+    controlsTab.Rows.push_back(heading("Gyro & motion"));
 #endif
-    auto gyro = PreferenceRow("GyroSensitivity", "Gyro sensitivity", 100, 25, 400, settingsChanged, percent);
-    gyro.Step = 5;
-    controlsTab.Rows.push_back(std::move(gyro));
+    const int legacyGyroFallback = std::clamp(Preference("GyroSensitivity", 100), 25, 400);
+    auto gyroX = PreferenceRow("GyroSensitivityX", "Horizontal sensitivity", legacyGyroFallback, 25, 400, settingsChanged, percent);
+    gyroX.Step = 5;
+    controlsTab.Rows.push_back(std::move(gyroX));
+    auto gyroY = PreferenceRow("GyroSensitivityY", "Vertical sensitivity", legacyGyroFallback, 25, 400, settingsChanged, percent);
+    gyroY.Step = 5;
+    controlsTab.Rows.push_back(std::move(gyroY));
+    auto gyroDeadzone = PreferenceRow("GyroDeadzone", "Gyro dead zone", 10, 0, 50, settingsChanged, percent);
+    gyroDeadzone.Step = 1;
+    gyroDeadzone.Help = "Ignores tiny resting tremor and residual drift (default 10%).";
+    controlsTab.Rows.push_back(std::move(gyroDeadzone));
+    auto gyroAutoZeroRow = PreferenceToggle("GyroAutoZero", "Auto-zero resting drift", true, settingsChanged);
+    gyroAutoZeroRow.Help = "Continuously zeroes out resting bias while the controller is held still.";
+    controlsTab.Rows.push_back(std::move(gyroAutoZeroRow));
     controlsTab.Rows.push_back(action("Calibrate motion", "Keep the device or motion controller still.",
                                   [self] { [self calibrateMotion]; }));
     controlsTab.Rows.push_back(heading("Aiming"));
     auto aim = PreferenceToggle("StickOnly", "Aim source", false, settingsChanged);
     aim.Kind = Menu::RowKind::Choice;
     aim.Choices = {"Automatic (stick + motion)", "Right stick"};
-    aim.Read = [] { return int(Preference("MotionSource", 1) == 0); };
+    aim.Read = [] { return int(Preference("MotionSource", TARGET_OS_TV ? 2 : 3) == 0); };
     aim.Write = [settingsChanged](int index) {
-        if (index == 1 && Preference("MotionSource", 1) != 0)
-            SavePreference("MotionDevice", Preference("MotionSource", 1));
-        SavePreference("MotionSource", index == 1 ? 0 : Preference("MotionDevice", 1));
+        const int fallbackDevice = TARGET_OS_TV ? 2 : 3;
+        if (index == 1 && Preference("MotionSource", fallbackDevice) != 0)
+            SavePreference("MotionDevice", Preference("MotionSource", fallbackDevice));
+        SavePreference("MotionSource", index == 1 ? 0 : Preference("MotionDevice", fallbackDevice));
         settingsChanged();
         return Menu::WriteResult{};
     };
@@ -2047,18 +2118,22 @@ static constexpr std::array<const char*, 13> TouchControlNames{
 #if !TARGET_OS_TV
     auto motionDevice = PreferenceToggle("MotionDevice", "Motion device", false, settingsChanged);
     motionDevice.Kind = Menu::RowKind::Choice;
-    motionDevice.Choices = {"Built-in device", "External controller"};
+    motionDevice.Choices = {"Auto (controller → device)", "Built-in device", "External controller"};
     motionDevice.Read = [] {
-        const int source = Preference("MotionSource", 1);
-        return (source ? source : Preference("MotionDevice", 1)) - 1;
+        const int source = Preference("MotionSource", 3);
+        const int effective = source ? source : Preference("MotionDevice", 3);
+        if (effective == 1) return 1;
+        if (effective == 2) return 2;
+        return 0;
     };
     motionDevice.Write = [settingsChanged](int index) {
-        SavePreference("MotionDevice", index + 1);
-        SavePreference("MotionSource", index + 1);
+        const int stored = (index == 1) ? 1 : (index == 2 ? 2 : 3);
+        SavePreference("MotionDevice", stored);
+        SavePreference("MotionSource", stored);
         settingsChanged();
         return Menu::WriteResult{};
     };
-    motionDevice.Available = [] { return Preference("MotionSource", 1) != 0; };
+    motionDevice.Available = [] { return Preference("MotionSource", 3) != 0; };
     motionDevice.UnavailableReason = "Choose Automatic (stick + motion) first.";
     controlsTab.Rows.push_back(std::move(motionDevice));
 #endif

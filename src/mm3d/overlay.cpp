@@ -126,8 +126,10 @@ void ApplyFrameInterpolation(bool enabled, bool cpu_vertices) {
 }
 void ApplyPresentationSettings(const Settings& settings) {
 #ifdef ENABLE_MM3D_GAME_FOLDER
-    DesktopMotion::Apply(settings.desktop_motion_source, settings.desktop_gyro_sensitivity,
-                         settings.desktop_invert_aim_x, settings.desktop_invert_aim_y);
+    DesktopMotion::Apply(settings.desktop_motion_source, settings.desktop_gyro_sensitivity_x,
+                         settings.desktop_gyro_sensitivity_y, settings.desktop_gyro_deadzone,
+                         settings.desktop_invert_aim_x, settings.desktop_invert_aim_y,
+                         settings.desktop_gyro_auto_zero);
     MouseLook::Apply(settings.mouse_look_enabled, settings.mouse_look_sensitivity,
                      settings.mouse_look_invert_x, settings.mouse_look_invert_y);
 #endif
@@ -881,12 +883,33 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             auto& s = state.settings;
             bool changed = AndroidMenuStyle::Combo("Motion source", &s.desktop_motion_source,
                 "Automatic (controller gyro)\0Profile setting\0Off\0");
-            changed |= ImGui::SliderFloat("Gyro sensitivity", &s.desktop_gyro_sensitivity, .25f, 4.f, "%.2fx");
+            changed |= ImGui::SliderFloat("Horizontal sensitivity", &s.desktop_gyro_sensitivity_x, .25f, 4.f, "%.2fx");
+            changed |= ImGui::SliderFloat("Vertical sensitivity", &s.desktop_gyro_sensitivity_y, .25f, 4.f, "%.2fx");
+            changed |= ImGui::SliderInt("Gyro deadzone", &s.desktop_gyro_deadzone, 0, 50, "%d%%");
+            changed |= AndroidMenuStyle::Checkbox("Auto-zero resting drift", &s.desktop_gyro_auto_zero);
             changed |= AndroidMenuStyle::Checkbox("Invert gyro aim X", &s.desktop_invert_aim_x);
             changed |= AndroidMenuStyle::Checkbox("Invert gyro aim Y", &s.desktop_invert_aim_y);
+            if (ImGui::Button("Calibrate gyro")) {
+                DesktopMotion::RequestCalibration();
+                state.status = "Calibrating gyro — keep controller still…";
+            }
+            const auto calib = DesktopMotion::CalibrationState();
+            if (calib == GyroFilter::CalibrationState::Running) {
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Keep controller still…");
+            } else if (calib == GyroFilter::CalibrationState::Succeeded) {
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Calibrated");
+            } else if (calib == GyroFilter::CalibrationState::FailedMoved) {
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Moved too much — try again");
+            }
             if (changed) {
-                DesktopMotion::Apply(s.desktop_motion_source, s.desktop_gyro_sensitivity,
-                                     s.desktop_invert_aim_x, s.desktop_invert_aim_y);
+                s.desktop_gyro_sensitivity = s.desktop_gyro_sensitivity_x;
+                DesktopMotion::Apply(s.desktop_motion_source, s.desktop_gyro_sensitivity_x,
+                                     s.desktop_gyro_sensitivity_y, s.desktop_gyro_deadzone,
+                                     s.desktop_invert_aim_x, s.desktop_invert_aim_y,
+                                     s.desktop_gyro_auto_zero);
                 state.status = s.Save(state.directory+"presentation.json") ? "Motion settings saved" : "Could not save motion settings";
             }
             ImGui::Spacing();

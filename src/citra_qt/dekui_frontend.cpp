@@ -1150,9 +1150,13 @@ class SettingsDialog final : public QDialog {
             }
 #ifdef ENABLE_MM3D_GAME_FOLDER
             const auto motion = Presentation();
+            const double legacyGyro = motion.value(QStringLiteral("desktop_gyro_sensitivity")).toDouble(1.0);
             Choice(QStringLiteral("Motion source"), {QStringLiteral("Automatic (controller gyro)"), QStringLiteral("Profile setting"), QStringLiteral("Off")},
                    motion.value(QStringLiteral("desktop_motion_source")).toInt(), [](int v) { Set(QStringLiteral("desktop_motion_source"), v); });
-            Number(QStringLiteral("Gyro sensitivity (×)"), QStringLiteral("desktop_gyro_sensitivity"), 1, .25, 4, .05);
+            Number(QStringLiteral("Horizontal gyro sensitivity (×)"), QStringLiteral("desktop_gyro_sensitivity_x"), legacyGyro, .25, 4, .05);
+            Number(QStringLiteral("Vertical gyro sensitivity (×)"), QStringLiteral("desktop_gyro_sensitivity_y"), legacyGyro, .25, 4, .05);
+            Number(QStringLiteral("Gyro deadzone (%)"), QStringLiteral("desktop_gyro_deadzone"), 10, 0, 50);
+            Bool(QStringLiteral("Auto-zero resting drift"), QStringLiteral("desktop_gyro_auto_zero"), true);
             Bool(QStringLiteral("Invert gyro aim X"), QStringLiteral("desktop_invert_aim_x"));
             Bool(QStringLiteral("Invert gyro aim Y"), QStringLiteral("desktop_invert_aim_y"));
             Bool(QStringLiteral("Mouse look (camera & aiming)"), QStringLiteral("mouse_look_enabled"));
@@ -1449,10 +1453,20 @@ bool NavigateLauncher(QWidget* dialog, int key) {
 #ifdef ENABLE_MM3D_GAME_FOLDER
 bool ConfigureBootFrameRate(QWidget* parent) {
     const auto settings = Presentation();
+    const double legacy_gyro = settings.value(QStringLiteral("desktop_gyro_sensitivity")).toDouble(1.0);
+    const float sens_x = static_cast<float>(settings.value(QStringLiteral("desktop_gyro_sensitivity_x")).toDouble(legacy_gyro));
+    const float sens_y = static_cast<float>(settings.value(QStringLiteral("desktop_gyro_sensitivity_y")).toDouble(legacy_gyro));
+    const int deadzone = settings.contains(QStringLiteral("desktop_gyro_deadzone"))
+                             ? settings.value(QStringLiteral("desktop_gyro_deadzone")).toInt(10)
+                             : 10;
+    const bool auto_zero = settings.contains(QStringLiteral("desktop_gyro_auto_zero"))
+                               ? settings.value(QStringLiteral("desktop_gyro_auto_zero")).toBool(true)
+                               : true;
     DesktopMotion::Apply(settings.value(QStringLiteral("desktop_motion_source")).toInt(),
-                         static_cast<float>(settings.value(QStringLiteral("desktop_gyro_sensitivity")).toDouble(1)),
+                         sens_x, sens_y, deadzone,
                          settings.value(QStringLiteral("desktop_invert_aim_x")).toBool(),
-                         settings.value(QStringLiteral("desktop_invert_aim_y")).toBool());
+                         settings.value(QStringLiteral("desktop_invert_aim_y")).toBool(),
+                         auto_zero);
     const bool enabled = settings.value(QStringLiteral("native_120fps")).toBool();
     RequestHighRefresh(enabled);
     if (enabled) {
