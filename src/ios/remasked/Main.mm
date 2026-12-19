@@ -420,12 +420,14 @@ static std::array<float, 6> sampleMotion(GCController* controller, bool switchPr
         };
         const auto r = orient(gyro.x, gyro.y, gyro.z);
         // Built-in CoreMotion (slot 0, held upright) has yaw on r[1] and roll on r[2].
-        // External GCController GCMotion (slot 1, held horizontally) has yaw on r[2] and roll on r[1].
+        // External GCController GCMotion (slot 1, held at a couch angle) splits horizontal yaw
+        // across -r[2] and -r[1]; combine both into pure 3DS yaw (Y) with zero roll (Z=0)
+        // so the virtual horizon stays level with no diagonal slant.
         const std::array<float, 3> rawDps = (slot == 1)
             ? std::array<float, 3>{
                   float(-r[0] * MM3D::GyroFilter::kRadToDeg),
-                  float(-r[2] * baseX * MM3D::GyroFilter::kRadToDeg),
-                  float(-r[1] * baseX * MM3D::GyroFilter::kRadToDeg),
+                  float((-r[2] - r[1]) * 0.70710678 * baseX * MM3D::GyroFilter::kRadToDeg),
+                  0.0f,
               }
             : std::array<float, 3>{
                   float(-r[0] * MM3D::GyroFilter::kRadToDeg),
